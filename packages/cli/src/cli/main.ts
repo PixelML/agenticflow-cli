@@ -96,6 +96,7 @@ import {
   findSkillsInPack,
   buildWorkflowFromSkill,
   resolveSkillByName,
+  resolvePackScript,
   type SkillDefinition,
 } from "./skill.js";
 import { fetchPlatformSkills, fetchPlatformPacks, PlatformCatalogError } from "./platform-catalog.js";
@@ -583,9 +584,11 @@ function loadActiveProfile(): Record<string, string> {
  * Resolve a value with priority: flag → env var → auth.json profile → fallback.
  */
 function resolveToken(options: { apiKey?: string }): string | null {
-  if (options.apiKey) return options.apiKey;
-  const fromEnv = process.env[AGENTICFLOW_API_KEY] ?? process.env[AUTH_ENV_API_KEY];
-  if (fromEnv) return fromEnv;
+  if (options.apiKey && options.apiKey.trim()) return options.apiKey;
+  for (const name of [AGENTICFLOW_API_KEY, AUTH_ENV_API_KEY]) {
+    const value = process.env[name];
+    if (value && value.trim()) return value;
+  }
   return loadActiveProfile()["api_key"] ?? null;
 }
 
@@ -2103,7 +2106,8 @@ export function createProgram(): Command {
         if (parsed) env[parsed[0]] = parsed[1];
       }
 
-      const apiKey = env["AGENTICFLOW_API_KEY"] ?? env["AGENTICFLOW_PUBLIC_API_KEY"];
+      const apiKey = [env["AGENTICFLOW_API_KEY"], env["AGENTICFLOW_PUBLIC_API_KEY"]]
+        .find(value => typeof value === "string" && value.trim());
       const workspaceId = env["AGENTICFLOW_WORKSPACE_ID"];
       const projectId = env["AGENTICFLOW_PROJECT_ID"];
       if (!apiKey) fail("missing_credentials", "No AGENTICFLOW_API_KEY or AGENTICFLOW_PUBLIC_API_KEY found in env file.");
@@ -2246,6 +2250,22 @@ export function createProgram(): Command {
           body: requestSpec.body ?? null,
         });
         return;
+      }
+
+      // Local policy guardrails apply before any credentialed dispatch.
+      let policy;
+      try {
+        policy = loadPolicy();
+      } catch (err) {
+        fail("policy_invalid", err instanceof Error ? err.message : String(err));
+      }
+      const violations = evaluatePolicy(policy, operation);
+      if (violations.length > 0) {
+        fail(
+          violations[0].code,
+          violations[0].detail,
+          "Update the local policy file (see `af policy show`) or remove the restriction.",
+        );
       }
 
       // Execute request
@@ -4356,9 +4376,9 @@ export function createProgram(): Command {
               }
               const env = { ...process.env, ...envVars };
 
-              const { execSync } = await import("node:child_process");
-              const scriptPath = resolve(resolved!.path, "..", "..", step.script);
-              const output = execSync(`bash "${scriptPath}"`, {
+              const { execFileSync } = await import("node:child_process");
+              const scriptPath = resolvePackScript(resolved!.path, step.script);
+              const output = execFileSync("bash", [scriptPath], {
                 env,
                 encoding: "utf-8",
                 timeout: timeoutMs,
@@ -7797,6 +7817,9 @@ export function createProgram(): Command {
     .command("serve")
     .description("Start the gateway with Paperclip channel. Alias for `af gateway serve --channels paperclip`."))
     .option("--port <port>", "Server port", "4100")
+    .option("--host <host>", "Interface to bind (default: 127.0.0.1)", "127.0.0.1")
+    .option("--gateway-secret <secret>", `Shared secret required from webhook callers (env: AF_GATEWAY_SECRET)`)
+    .option("--allow-private-callbacks", "Allow generic webhook callbacks to loopback/private addresses", false)
     .option("--verbose", "Verbose logging", false)
     .action(async (opts: Record<string, unknown>) => {
       const afApiKey = resolveToken(program.opts());
@@ -7805,6 +7828,8 @@ export function createProgram(): Command {
         afBaseUrl: resolveBaseUrl(program.opts()),
         afApiKey: afApiKey ?? "",
         verbose: Boolean(opts.verbose),
+        listenHost: opts.host as string,
+        webhookSecret: (opts.gatewaySecret as string) ?? process.env["AF_GATEWAY_SECRET"],
       };
       const connector = new PaperclipConnector({
         paperclipUrl: resolvePaperclipUrl(opts.paperclipUrl as string | undefined),
@@ -7817,6 +7842,7 @@ export function createProgram(): Command {
     .command("connect")
     .description("Update all AF-deployed agents to route through the bridge webhook."))
     .option("--bridge-url <url>", "Gateway webhook URL", "http://localhost:4100/webhook/paperclip")
+    .option("--gateway-secret <secret>", `Shared secret to send to the gateway (env: AF_GATEWAY_SECRET)`)
     .action(async (opts: Record<string, string>) => {
       const { pc, companyId } = await pcContext(opts);
       const agents = await pc.listAgents(companyId);
@@ -7829,13 +7855,25 @@ export function createProgram(): Command {
       }
 
       const results: Array<{ id: string; name: string; status: string }> = [];
+      const gatewaySecret = opts.gatewaySecret ?? process.env["AF_GATEWAY_SECRET"];
       for (const agent of afAgents) {
         try {
           const currentConfig = agent.adapterConfig as Record<string, unknown>;
+          // The bridge authenticates to AgenticFlow with its own operator key.
+          // Drop the copy stored in Paperclip once the agent uses the bridge.
+          const previousHeaders = (currentConfig.headers ?? {}) as Record<string, unknown>;
+          const safeHeaders = Object.fromEntries(
+            Object.entries(previousHeaders).filter(([key]) => key.toLowerCase() !== "authorization"),
+          );
           await pc.updateAgent(agent.id, {
             adapterConfig: {
               ...currentConfig,
               url: opts.bridgeUrl,
+              headers: {
+                ...safeHeaders,
+                "Content-Type": "application/json",
+                ...(gatewaySecret ? { "X-Gateway-Secret": gatewaySecret } : {}),
+              },
             },
             replaceAdapterConfig: true,
           });
@@ -7867,19 +7905,26 @@ export function createProgram(): Command {
     .command("serve")
     .description("Start the gateway server. Point external webhooks at /webhook/<channel>.")
     .option("--port <port>", "Server port", "4100")
+    .option("--host <host>", "Interface to bind (default: 127.0.0.1)", "127.0.0.1")
+    .option("--gateway-secret <secret>", `Shared secret required from webhook callers (env: AF_GATEWAY_SECRET)`)
+    .option("--allow-private-callbacks", "Allow generic webhook callbacks to loopback/private addresses", false)
     .option("--channels <list>", "Comma-separated channels to enable (paperclip,linear,webhook)", "paperclip,webhook")
     .option("--paperclip-url <url>", `Paperclip URL (env: ${PAPERCLIP_URL_ENV})`)
     .option("--linear-api-key <key>", "Linear API key (env: LINEAR_API_KEY)")
+    .option("--linear-webhook-secret <secret>", "Linear webhook signing secret (env: LINEAR_WEBHOOK_SECRET)")
     .option("--linear-agent-map <json>", 'Team→Agent mapping JSON, e.g. \'{"ENG":"af-uuid"}\'')
     .option("--verbose", "Verbose logging", false)
     .action(async (opts: Record<string, unknown>) => {
       const afApiKey = resolveToken(program.opts());
       const afBaseUrl = resolveBaseUrl(program.opts());
+      const gatewaySecret = (opts.gatewaySecret as string) ?? process.env["AF_GATEWAY_SECRET"];
       const gwConfig: GatewayConfig = {
         port: Number.parseInt(opts.port as string, 10),
         afBaseUrl,
         afApiKey: afApiKey ?? "",
         verbose: Boolean(opts.verbose),
+        listenHost: opts.host as string,
+        webhookSecret: gatewaySecret,
       };
 
       const channelNames = (opts.channels as string).split(",").map((s) => s.trim());
@@ -7902,9 +7947,12 @@ export function createProgram(): Command {
           connectors.push(new LinearConnector({
             linearApiKey: apiKey,
             agentMapping: JSON.parse(mapJson) as Record<string, string>,
+            webhookSecret: (opts.linearWebhookSecret as string) ?? process.env["LINEAR_WEBHOOK_SECRET"],
           }));
         } else if (ch === "webhook") {
-          connectors.push(new WebhookConnector());
+          connectors.push(new WebhookConnector({
+            allowPrivateCallbacks: Boolean(opts.allowPrivateCallbacks),
+          }));
         } else {
           fail("unknown_channel", `Unknown channel: ${ch}. Available: paperclip, linear, webhook`);
         }

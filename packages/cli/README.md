@@ -2,7 +2,7 @@
 
 Command-line interface for the [AgenticFlow](https://agenticflow.ai) platform. Build workflows, agents, and multi-agent workforces. Designed as the **API contract for AI agents** — Ishi (AgenticFlow's first-party desktop agent), Claude Code, OpenAI Codex, Cursor, Gemini CLI, and other compatible hosts all drive AgenticFlow through this CLI.
 
-Current version: **1.11.1**. Built on [`@pixelml/agenticflow-sdk@1.6.0`](https://www.npmjs.com/package/@pixelml/agenticflow-sdk).
+Current version: **1.12.0**. Built on [`@pixelml/agenticflow-sdk@1.7.0`](https://www.npmjs.com/package/@pixelml/agenticflow-sdk).
 
 ## Install
 
@@ -140,6 +140,12 @@ curl -X POST http://localhost:4100/webhook/webhook \
   -d '{"agent_id":"<id>","message":"Summarize Q4 report"}'
 ```
 
+The default bind is loopback-only. Binding to a public interface requires
+`--gateway-secret` (or `AF_GATEWAY_SECRET`) unless every enabled connector
+verifies a provider signature. Generic callbacks reject loopback/private
+destinations by default; `--allow-private-callbacks` is a local-development
+opt-in.
+
 ## AI-Agent Discovery
 
 ```bash
@@ -198,6 +204,9 @@ af playbook template-bootstrap         # Start from pre-built templates
 | `AF_SILENCE_DEPRECATIONS` | Set `=1` to suppress deprecation warnings |
 | `AF_SHOW_DEPRECATED` | Set `=1` to un-hide pack/paperclip/company in `--help` |
 | `AF_INSECURE_TLS` | Set `=1` to opt-in to insecure TLS (off by default) |
+| `AGENTICFLOW_BASE_URL` | Override the API base URL |
+| `AF_GATEWAY_SECRET` | Shared secret for Gateway webhook authentication |
+| `LINEAR_WEBHOOK_SECRET` | Verify Linear webhook signatures |
 
 ## Links
 

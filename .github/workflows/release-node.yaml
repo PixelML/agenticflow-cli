@@ -38,6 +38,10 @@ jobs:
         id: meta
         run: |
           VERSION="${RELEASE_TAG#cli-v}"
+          if ! printf '%s' "$VERSION" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?(\+[0-9A-Za-z.-]+)?$'; then
+            echo "::error::Release tag must carry a SemVer version after cli-v."
+            exit 1
+          fi
           echo "version=$VERSION" >> "$GITHUB_OUTPUT"
           echo "📦 CLI v$VERSION"
 
@@ -67,7 +71,9 @@ jobs:
 
       - name: Set package version
         working-directory: packages/cli
-        run: npm version "${{ steps.meta.outputs.version }}" --no-git-tag-version --allow-same-version
+        env:
+          VERSION: ${{ steps.meta.outputs.version }}
+        run: npm version "$VERSION" --no-git-tag-version --allow-same-version
 
       - name: Stage package on npm (approval required)
         working-directory: packages/cli
@@ -78,9 +84,11 @@ jobs:
         run: npm stage publish --access public --provenance=${{ github.event_name == 'push' }}
 
       - name: Summary
+        env:
+          VERSION: ${{ steps.meta.outputs.version }}
         run: |
-          echo "## CLI v${{ steps.meta.outputs.version }} staged — approval required" >> "$GITHUB_STEP_SUMMARY"
-          echo "- @pixelml/agenticflow-cli@${{ steps.meta.outputs.version }} is awaiting review; it is not published yet." >> "$GITHUB_STEP_SUMMARY"
+          echo "## CLI v$VERSION staged — approval required" >> "$GITHUB_STEP_SUMMARY"
+          echo "- @pixelml/agenticflow-cli@$VERSION is awaiting review; it is not published yet." >> "$GITHUB_STEP_SUMMARY"
           echo "- Review it in npmjs.com → Staged Packages and approve with 2FA." >> "$GITHUB_STEP_SUMMARY"
           echo "- After approval, verify the npm version and create the GitHub Release for ${RELEASE_TAG}." >> "$GITHUB_STEP_SUMMARY"
 
@@ -98,6 +106,10 @@ jobs:
         id: meta
         run: |
           VERSION="${RELEASE_TAG#sdk-v}"
+          if ! printf '%s' "$VERSION" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?(\+[0-9A-Za-z.-]+)?$'; then
+            echo "::error::Release tag must carry a SemVer version after sdk-v."
+            exit 1
+          fi
           echo "version=$VERSION" >> "$GITHUB_OUTPUT"
           echo "📦 SDK v$VERSION"
 
@@ -121,7 +133,9 @@ jobs:
 
       - name: Set package version
         working-directory: packages/sdk
-        run: npm version "${{ steps.meta.outputs.version }}" --no-git-tag-version --allow-same-version
+        env:
+          VERSION: ${{ steps.meta.outputs.version }}
+        run: npm version "$VERSION" --no-git-tag-version --allow-same-version
 
       - name: Stage package on npm (approval required)
         working-directory: packages/sdk
@@ -132,8 +146,10 @@ jobs:
         run: npm stage publish --access public --provenance=${{ github.event_name == 'push' }}
 
       - name: Summary
+        env:
+          VERSION: ${{ steps.meta.outputs.version }}
         run: |
-          echo "## SDK v${{ steps.meta.outputs.version }} staged — approval required" >> "$GITHUB_STEP_SUMMARY"
-          echo "- @pixelml/agenticflow-sdk@${{ steps.meta.outputs.version }} is awaiting review; it is not published yet." >> "$GITHUB_STEP_SUMMARY"
+          echo "## SDK v$VERSION staged — approval required" >> "$GITHUB_STEP_SUMMARY"
+          echo "- @pixelml/agenticflow-sdk@$VERSION is awaiting review; it is not published yet." >> "$GITHUB_STEP_SUMMARY"
           echo "- Review it in npmjs.com → Staged Packages and approve with 2FA." >> "$GITHUB_STEP_SUMMARY"
           echo "- After approval, verify the npm version and create the GitHub Release for ${RELEASE_TAG}." >> "$GITHUB_STEP_SUMMARY"

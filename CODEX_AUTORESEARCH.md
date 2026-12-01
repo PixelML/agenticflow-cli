@@ -1,10 +1,15 @@
 # Autoresearch: Make the Best AgenticFlow CLI for AI Agents
 
+> Manual research exercise. It uses live services and local Gateway/Paperclip
+> ports; run it only with a disposable workspace.
+
 You are Codex. Your job is to use the AgenticFlow CLI binary and iteratively improve it through experimentation.
 
 ## Binary Location
 ```bash
-alias af='node /Users/sean/WIP/Antigravity-Workspace/agenticflow-js-cli/packages/cli/dist/bin/agenticflow.js'
+npm ci
+npm run build
+alias af='node "$PWD/packages/cli/dist/bin/agenticflow.js"'
 ```
 
 ## Your Mission

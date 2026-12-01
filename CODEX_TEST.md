@@ -1,13 +1,23 @@
 # AgenticFlow CLI — Full Feature Test Plan
 
-You are testing the AgenticFlow CLI (`af`). The binary is at:
+> Legacy manual integration checklist. It uses a live AgenticFlow account,
+> Paperclip and a running Gateway, creates resources, and must not run in CI or
+> against a shared production workspace.
+
+From the repository root, build the CLI:
+```bash
+npm ci
+npm run build
 ```
-node /Users/sean/WIP/Antigravity-Workspace/agenticflow-js-cli/packages/cli/dist/bin/agenticflow.js
+
+The local binary is at:
+```
+node "$PWD/packages/cli/dist/bin/agenticflow.js"
 ```
 
 Create a shell alias first:
 ```bash
-alias af='node /Users/sean/WIP/Antigravity-Workspace/agenticflow-js-cli/packages/cli/dist/bin/agenticflow.js'
+alias af='node "$PWD/packages/cli/dist/bin/agenticflow.js"'
 ```
 
 ## Services Running
@@ -99,7 +109,8 @@ After completing all steps, write a test report to /tmp/af-test-report.md with:
 - Summary of what works and what doesn't
 
 ## Important Notes
-- Always add `2>/dev/null` to suppress TLS warnings in output
+- Keep certificate verification enabled; use `AF_INSECURE_TLS=1` only for an
+  explicitly configured local self-signed backend.
 - Use `--json` flag where available for parseable output
 - UUIDs from previous steps are needed in later steps — save them
 - The gateway is already running on port 4100

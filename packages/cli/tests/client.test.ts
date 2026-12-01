@@ -1,4 +1,4 @@
-import { describe, it, expect } from "vitest";
+import { afterEach, describe, it, expect, vi } from "vitest";
 import { parseKeyValuePairs, loadJsonPayload, buildRequestSpec, resolveApiKey } from "../src/cli/client.js";
 import type { Operation } from "../src/cli/spec.js";
 
@@ -106,26 +106,30 @@ describe("CLI Client", () => {
   });
 
   describe("resolveApiKey", () => {
+    afterEach(() => {
+      vi.unstubAllEnvs();
+    });
+
     it("returns explicit key when provided", () => {
       expect(resolveApiKey("my-key")).toBe("my-key");
     });
 
-    it("falls back to env variable", () => {
-      const original = process.env["AGENTICFLOW_PUBLIC_API_KEY"];
-      process.env["AGENTICFLOW_PUBLIC_API_KEY"] = "env-key";
+    it("prefers AGENTICFLOW_API_KEY", () => {
+      vi.stubEnv("AGENTICFLOW_API_KEY", "env-key");
+      vi.stubEnv("AGENTICFLOW_PUBLIC_API_KEY", "legacy-key");
       expect(resolveApiKey()).toBe("env-key");
-      if (original) {
-        process.env["AGENTICFLOW_PUBLIC_API_KEY"] = original;
-      } else {
-        delete process.env["AGENTICFLOW_PUBLIC_API_KEY"];
-      }
+    });
+
+    it.each(["", "   "])("supports the legacy public key alias when the primary key is %j", primary => {
+      vi.stubEnv("AGENTICFLOW_API_KEY", primary);
+      vi.stubEnv("AGENTICFLOW_PUBLIC_API_KEY", "legacy-key");
+      expect(resolveApiKey()).toBe("legacy-key");
     });
 
     it("returns null when neither provided", () => {
-      const original = process.env["AGENTICFLOW_PUBLIC_API_KEY"];
-      delete process.env["AGENTICFLOW_PUBLIC_API_KEY"];
+      vi.stubEnv("AGENTICFLOW_API_KEY", "");
+      vi.stubEnv("AGENTICFLOW_PUBLIC_API_KEY", "");
       expect(resolveApiKey()).toBeNull();
-      if (original) process.env["AGENTICFLOW_PUBLIC_API_KEY"] = original;
     });
   });
 });

@@ -17,6 +17,12 @@ function createMockConnector(name: string, task?: InboundTask | null): ChannelCo
   };
 }
 
+// The CLI server opts into unauthenticated loopback requests explicitly. A
+// directly constructed serverless handler must configure a secret instead.
+function createLocalGatewayHandler(connectors: ChannelConnector[]) {
+  return createGatewayHandler(MOCK_CONFIG, connectors, { allowUnauthenticatedLoopback: true });
+}
+
 describe("createGatewayHandler", () => {
   beforeEach(() => {
     vi.restoreAllMocks();
@@ -29,7 +35,7 @@ describe("createGatewayHandler", () => {
   describe("health endpoint", () => {
     it("returns 200 with status ok", async () => {
       const connectors = [createMockConnector("paperclip")];
-      const handler = createGatewayHandler(MOCK_CONFIG, connectors);
+      const handler = createLocalGatewayHandler(connectors);
 
       const req = new Request("http://localhost/health", { method: "GET" });
       const resp = await handler(req);
@@ -42,7 +48,7 @@ describe("createGatewayHandler", () => {
 
     it("lists connected connectors", async () => {
       const connectors = [createMockConnector("paperclip"), createMockConnector("linear")];
-      const handler = createGatewayHandler(MOCK_CONFIG, connectors);
+      const handler = createLocalGatewayHandler(connectors);
 
       const req = new Request("http://localhost/health", { method: "GET" });
       const resp = await handler(req);
@@ -52,7 +58,7 @@ describe("createGatewayHandler", () => {
     });
 
     it("returns empty connectors list when none provided", async () => {
-      const handler = createGatewayHandler(MOCK_CONFIG, []);
+      const handler = createLocalGatewayHandler([]);
 
       const req = new Request("http://localhost/health", { method: "GET" });
       const resp = await handler(req);
@@ -65,7 +71,7 @@ describe("createGatewayHandler", () => {
   describe("webhook endpoint", () => {
     it("returns 404 for unknown channel", async () => {
       const connectors = [createMockConnector("paperclip")];
-      const handler = createGatewayHandler(MOCK_CONFIG, connectors);
+      const handler = createLocalGatewayHandler(connectors);
 
       const req = new Request("http://localhost/webhook/unknown", {
         method: "POST",
@@ -82,7 +88,7 @@ describe("createGatewayHandler", () => {
 
     it("returns 400 for empty request body", async () => {
       const connectors = [createMockConnector("paperclip")];
-      const handler = createGatewayHandler(MOCK_CONFIG, connectors);
+      const handler = createLocalGatewayHandler(connectors);
 
       const req = new Request("http://localhost/webhook/paperclip", {
         method: "POST",
@@ -96,7 +102,7 @@ describe("createGatewayHandler", () => {
 
     it("returns 400 for invalid JSON", async () => {
       const connectors = [createMockConnector("paperclip")];
-      const handler = createGatewayHandler(MOCK_CONFIG, connectors);
+      const handler = createLocalGatewayHandler(connectors);
 
       const req = new Request("http://localhost/webhook/paperclip", {
         method: "POST",
@@ -110,7 +116,7 @@ describe("createGatewayHandler", () => {
 
     it("skips when connector returns null", async () => {
       const connector = createMockConnector("paperclip", null);
-      const handler = createGatewayHandler(MOCK_CONFIG, [connector]);
+      const handler = createLocalGatewayHandler([connector]);
 
       const req = new Request("http://localhost/webhook/paperclip", {
         method: "POST",
@@ -132,7 +138,7 @@ describe("createGatewayHandler", () => {
         replyContext: {},
       };
       const connector = createMockConnector("paperclip", mockTask);
-      const handler = createGatewayHandler(MOCK_CONFIG, [connector]);
+      const handler = createLocalGatewayHandler([connector]);
 
       const body = JSON.stringify({ event: "new_message", text: "Hello!" });
       const req = new Request("http://localhost/webhook/paperclip", {
@@ -154,7 +160,7 @@ describe("createGatewayHandler", () => {
       const paperclip = createMockConnector("paperclip", null);
       const linear = createMockConnector("linear", null);
       const webhook = createMockConnector("webhook", null);
-      const handler = createGatewayHandler(MOCK_CONFIG, [paperclip, linear, webhook]);
+      const handler = createLocalGatewayHandler([paperclip, linear, webhook]);
 
       const req = new Request("http://localhost/webhook/linear", {
         method: "POST",
@@ -170,7 +176,7 @@ describe("createGatewayHandler", () => {
 
     it("returns 404 for unknown channel with multiple connectors", async () => {
       const connectors = [createMockConnector("paperclip"), createMockConnector("linear")];
-      const handler = createGatewayHandler(MOCK_CONFIG, connectors);
+      const handler = createLocalGatewayHandler(connectors);
 
       const req = new Request("http://localhost/webhook/webhook", {
         method: "POST",
@@ -189,7 +195,7 @@ describe("createGatewayHandler", () => {
   describe("error handling", () => {
     it("returns 404 for non-webhook routes", async () => {
       const connectors = [createMockConnector("paperclip")];
-      const handler = createGatewayHandler(MOCK_CONFIG, connectors);
+      const handler = createLocalGatewayHandler(connectors);
 
       const req = new Request("http://localhost/unknown", { method: "GET" });
       const resp = await handler(req);
@@ -199,7 +205,7 @@ describe("createGatewayHandler", () => {
 
     it("returns 404 for non-POST webhook requests", async () => {
       const connectors = [createMockConnector("paperclip")];
-      const handler = createGatewayHandler(MOCK_CONFIG, connectors);
+      const handler = createLocalGatewayHandler(connectors);
 
       const req = new Request("http://localhost/webhook/paperclip", { method: "GET" });
       const resp = await handler(req);
@@ -209,7 +215,7 @@ describe("createGatewayHandler", () => {
 
     it("returns 404 for PUT requests", async () => {
       const connectors = [createMockConnector("paperclip")];
-      const handler = createGatewayHandler(MOCK_CONFIG, connectors);
+      const handler = createLocalGatewayHandler(connectors);
 
       const req = new Request("http://localhost/webhook/paperclip", {
         method: "PUT",
@@ -223,7 +229,7 @@ describe("createGatewayHandler", () => {
 
     it("returns 404 for DELETE requests", async () => {
       const connectors = [createMockConnector("paperclip")];
-      const handler = createGatewayHandler(MOCK_CONFIG, connectors);
+      const handler = createLocalGatewayHandler(connectors);
 
       const req = new Request("http://localhost/webhook/paperclip", { method: "DELETE" });
       const resp = await handler(req);
@@ -232,7 +238,7 @@ describe("createGatewayHandler", () => {
     });
 
     it("works with no connectors (all webhook routes return 404)", async () => {
-      const handler = createGatewayHandler(MOCK_CONFIG, []);
+      const handler = createLocalGatewayHandler([]);
 
       const req = new Request("http://localhost/webhook/anything", {
         method: "POST",

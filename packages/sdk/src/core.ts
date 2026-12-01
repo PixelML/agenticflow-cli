@@ -215,12 +215,16 @@ function hasAuthorization(headers: Record<string, string>): boolean {
 
 function resolveApiKey(apiKey?: string | null): string | null {
   if (apiKey && apiKey.trim()) return apiKey;
-  return process.env[AGENTICFLOW_API_KEY] ?? null;
+  const fromEnv = process.env[AGENTICFLOW_API_KEY];
+  return fromEnv && fromEnv.trim() ? fromEnv : null;
 }
 
 function resolveEnvValue(value?: string | null, envKey?: string): string | null {
   if (value && value.trim()) return value;
-  if (envKey) return process.env[envKey] ?? null;
+  if (envKey) {
+    const fromEnv = process.env[envKey];
+    if (fromEnv && fromEnv.trim()) return fromEnv;
+  }
   return null;
 }
 

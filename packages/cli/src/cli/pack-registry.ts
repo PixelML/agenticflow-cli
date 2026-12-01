@@ -7,18 +7,21 @@
  */
 
 import {
+  cpSync,
   existsSync,
+  lstatSync,
   mkdirSync,
   mkdtempSync,
   readFileSync,
+  realpathSync,
+  renameSync,
   writeFileSync,
   readdirSync,
   rmSync,
-  statSync,
 } from "node:fs";
-import { resolve, join, basename } from "node:path";
+import { resolve, join, basename, relative, isAbsolute, sep } from "node:path";
 import { homedir, tmpdir } from "node:os";
-import { execSync } from "node:child_process";
+import { execFileSync } from "node:child_process";
 
 import type { AgenticFlowClient } from "@pixelml/agenticflow-sdk";
 import { validatePackAtPath, loadPackManifest, type PackManifest } from "./pack.js";
@@ -98,6 +101,133 @@ export function packsDir(): string {
   return dir;
 }
 
+/** File the installer owns inside an installed pack. Never trusted from a source. */
+const INSTALL_METADATA_FILE = ".install.json";
+
+/**
+ * Pack names become a single directory under `packsDir`. Reject anything that
+ * could resolve to another path (e.g. `..`, `a/b`) before touching the disk.
+ */
+export function assertValidPackName(name: string): string {
+  if (
+    typeof name !== "string" ||
+    name.length === 0 ||
+    name.startsWith(".") ||
+    name === "." ||
+    name === ".." ||
+    name.includes("/") ||
+    name.includes("\\") ||
+    name.includes("\0")
+  ) {
+    throw new Error(
+      `Invalid pack name '${String(name)}': expected a single directory name, not a path.`,
+    );
+  }
+  return name;
+}
+
+/** Resolve an installed pack directory, requiring a strict child of packsDir. */
+export function installedPackPath(name: string): string {
+  assertValidPackName(name);
+  const root = packsDir();
+  const dir = resolve(root, name);
+  const rel = relative(root, dir);
+  if (!rel || rel.startsWith("..") || isAbsolute(rel) || rel.includes(sep)) {
+    throw new Error(`Invalid pack name '${name}': it resolves outside the packs directory.`);
+  }
+  return dir;
+}
+
+/** True when `candidate` is the directory `root` or a descendant of it. */
+function isInside(root: string, candidate: string): boolean {
+  const rel = relative(resolve(root), resolve(candidate));
+  return rel.length === 0 || (!rel.startsWith("..") && !isAbsolute(rel));
+}
+
+/** True when the path exists as any entry, including a dangling symbolic link. */
+function pathExists(target: string): boolean {
+  try {
+    lstatSync(target);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/** Recursively list symlinked entries under `root`. Never follows links. */
+function findSymlinkEntries(root: string): string[] {
+  const found: string[] = [];
+  const stack: string[] = [root];
+  while (stack.length > 0) {
+    const dir = stack.pop() as string;
+    let entries: string[];
+    try {
+      entries = readdirSync(dir);
+    } catch {
+      continue;
+    }
+    for (const entry of entries) {
+      const full = join(dir, entry);
+      let entryStat;
+      try {
+        entryStat = lstatSync(full);
+      } catch {
+        continue;
+      }
+      if (entryStat.isSymbolicLink()) {
+        found.push(relative(root, full));
+        continue;
+      }
+      if (entryStat.isDirectory()) stack.push(full);
+    }
+  }
+  return found.sort();
+}
+
+/**
+ * Reject any pack tree containing symbolic links. Installed pack files are read
+ * later (pack.yaml, workflows, skills), so a link could redirect those reads or
+ * writes outside the pack directory.
+ */
+export function assertSafePackTree(root: string): void {
+  const links = findSymlinkEntries(root);
+  if (links.length === 0) return;
+  const preview = links.slice(0, 5).join(", ");
+  const suffix = links.length > 5 ? ` (+${links.length - 5} more)` : "";
+  throw new Error(
+    `Pack contains symbolic links, which are not supported: ${preview}${suffix}`,
+  );
+}
+
+/** Resolve an existing directory and return its real (symlink-free) path. */
+function requireRealDirectory(candidate: string, label: string): string {
+  let real: string;
+  try {
+    real = realpathSync(candidate);
+  } catch {
+    throw new Error(`${label} '${candidate}' does not exist.`);
+  }
+  if (!lstatSync(real).isDirectory()) {
+    throw new Error(`${label} '${candidate}' is not a directory.`);
+  }
+  return real;
+}
+
+/** Resolve `candidate` and require its real path to stay inside `root`. */
+function resolveContainedPath(root: string, candidate: string, label: string): string {
+  const realRoot = realpathSync(root);
+  let realCandidate: string;
+  try {
+    realCandidate = realpathSync(candidate);
+  } catch {
+    throw new Error(`${label} '${candidate}' does not exist.`);
+  }
+  if (!isInside(realRoot, realCandidate)) {
+    throw new Error(`${label} '${candidate}' resolves outside ${realRoot}.`);
+  }
+  return realCandidate;
+}
+
 // ───────────────────────────────────────────────────────────────────
 // Source parsing
 // ───────────────────────────────────────────────────────────────────
@@ -117,10 +247,20 @@ export function packsDir(): string {
  * e.g. "PixelML/skills/packs/security-pack" → repo "PixelML/skills", subpath "packs/security-pack"
  */
 function parseGitHubSlug(slug: string, raw: string): PackSource {
-  const parts = slug.split("/");
+  const parts = slug.replace(/\/+$/, "").split("/");
+  if (parts.length < 2) {
+    throw new Error(`Invalid pack source '${raw}': expected a GitHub owner/repo path.`);
+  }
+  for (const part of parts) {
+    if (!part || part === "." || part === ".." || part.includes("\\") || part.includes("\0")) {
+      throw new Error(
+        `Invalid pack source '${raw}': GitHub paths may not contain empty, '.', '..' or backslash segments.`,
+      );
+    }
+  }
   const repo = parts.slice(0, 2).join("/");
   const subpath = parts.length > 2 ? parts.slice(2).join("/") : undefined;
-  const name = parts[parts.length - 1];
+  const name = assertValidPackName(parts[parts.length - 1]);
   return {
     kind: "github",
     raw,
@@ -144,7 +284,7 @@ export function parsePackSource(raw: string): PackSource {
   }
 
   if (raw.startsWith("git@") || (raw.startsWith("https://") && raw.includes(".git"))) {
-    const name = basename(raw).replace(/\.git$/, "");
+    const name = assertValidPackName(basename(raw).replace(/\.git$/, ""));
     return {
       kind: "git",
       raw,
@@ -155,7 +295,7 @@ export function parsePackSource(raw: string): PackSource {
 
   // Local path
   const absPath = resolve(raw);
-  const name = basename(absPath);
+  const name = assertValidPackName(basename(absPath));
   return {
     kind: "local",
     raw,
@@ -167,6 +307,106 @@ export function parsePackSource(raw: string): PackSource {
 // ───────────────────────────────────────────────────────────────────
 // Install
 // ───────────────────────────────────────────────────────────────────
+
+const GIT_CLONE_TIMEOUT_MS = 120_000;
+
+/**
+ * Remove credentials from git output before it reaches a terminal, log, or an
+ * error returned to an agent. Git commonly includes the full remote URL in
+ * its authentication errors.
+ */
+function redactSecrets(text: string): string {
+  return text
+    .replace(/\b(https?:\/\/)[^\s/@]+@/gi, "$1[REDACTED]@")
+    .replace(/\b(Bearer|token|password|passwd|secret)(\s*[:=]\s*)[^\s,;]+/gi, "$1$2[REDACTED]")
+    .replace(/\b(?:gh[pousr]_[A-Za-z0-9_]{20,}|github_pat_[A-Za-z0-9_]{20,})\b/g, "[REDACTED]");
+}
+
+function describeCommandFailure(err: unknown): string {
+  if (err && typeof err === "object") {
+    const rec = err as { stderr?: unknown; message?: unknown };
+    if (rec.stderr instanceof Buffer) {
+      const text = rec.stderr.toString("utf-8").trim();
+      if (text) return redactSecrets(text.split("\n").slice(-5).join(" ")).slice(0, 500);
+    }
+    if (typeof rec.stderr === "string" && rec.stderr.trim()) {
+      return redactSecrets(rec.stderr.trim().split("\n").slice(-5).join(" ")).slice(0, 500);
+    }
+    if (typeof rec.message === "string") return redactSecrets(rec.message);
+  }
+  return redactSecrets(String(err));
+}
+
+function cloneRepository(url: string, destination: string): void {
+  try {
+    execFileSync("git", ["clone", "--depth", "1", "--", url, destination], {
+      stdio: "pipe",
+      timeout: GIT_CLONE_TIMEOUT_MS,
+      env: { ...process.env, GIT_TERMINAL_PROMPT: "0" },
+    });
+  } catch (err) {
+    throw new Error(
+      `git clone failed for '${redactSecrets(url)}': ${describeCommandFailure(err)}`,
+      { cause: err },
+    );
+  }
+}
+
+/**
+ * Materialize a pack source into `destination` (which must not exist yet).
+ * Arguments are passed to git as an argv array so shell metacharacters in a
+ * path or URL are always treated literally.
+ */
+function fetchPackInto(destination: string, source: PackSource): void {
+  if (source.kind === "local") {
+    const sourceDir = requireRealDirectory(source.location, "Pack source");
+    const packsRoot = requireRealDirectory(packsDir(), "Packs directory");
+    if (isInside(packsRoot, sourceDir) || isInside(sourceDir, packsRoot)) {
+      throw new Error(
+        `Refusing to install from '${source.location}': it overlaps the packs directory.`,
+      );
+    }
+    cpSync(sourceDir, destination, {
+      recursive: true,
+      dereference: false,
+      verbatimSymlinks: true,
+      errorOnExist: true,
+    });
+    return;
+  }
+
+  if (source.kind === "github") {
+    const url = `https://github.com/${source.location}.git`;
+    if (!source.subpath) {
+      cloneRepository(url, destination);
+      return;
+    }
+    const cloneRoot = mkdtempSync(join(tmpdir(), "agenticflow-pack-clone-"));
+    try {
+      const repoDir = join(cloneRoot, "repo");
+      cloneRepository(url, repoDir);
+      const candidate = resolve(repoDir, source.subpath);
+      if (!isInside(repoDir, candidate)) {
+        throw new Error(`Pack subpath '${source.subpath}' resolves outside the repository.`);
+      }
+      const sourceDir = resolveContainedPath(repoDir, candidate, "Pack subpath");
+      if (!lstatSync(sourceDir).isDirectory()) {
+        throw new Error(`Pack subpath '${source.subpath}' is not a directory in the repository.`);
+      }
+      cpSync(sourceDir, destination, {
+        recursive: true,
+        dereference: false,
+        verbatimSymlinks: true,
+        errorOnExist: true,
+      });
+    } finally {
+      rmSync(cloneRoot, { recursive: true, force: true });
+    }
+    return;
+  }
+
+  cloneRepository(source.location, destination);
+}
 
 /**
  * Install a pack from a source (git or local).
@@ -181,165 +421,162 @@ export async function installPack(
   client?: AgenticFlowClient | null,
   options?: PackInstallOptions,
 ): Promise<PackInstallManifest> {
-  const targetDir = resolve(packsDir(), source.name);
+  const name = assertValidPackName(source.name);
+  const root = packsDir();
+  const targetDir = installedPackPath(name);
 
-  if (existsSync(targetDir)) {
-    if (!options?.force) {
-      throw new Error(
-        `Pack '${source.name}' is already installed at ${targetDir}. Use --force to overwrite.`,
-      );
-    }
-    rmSync(targetDir, { recursive: true, force: true });
+  if (pathExists(targetDir) && !options?.force) {
+    throw new Error(
+      `Pack '${name}' is already installed at ${targetDir}. Use --force to overwrite.`,
+    );
+  }
+  if (pathExists(targetDir) && lstatSync(targetDir).isSymbolicLink()) {
+    throw new Error(`Refusing to install over '${targetDir}': it is a symbolic link.`);
   }
 
-  // Clone or copy
-  if (source.kind === "github" && source.subpath) {
-    // Monorepo: clone to temp dir, then copy the subpath
-    const tmpClone = mkdtempSync(join(tmpdir(), "agenticflow-pack-clone-"));
-    try {
-      const url = `https://github.com/${source.location}.git`;
-      execSync(`git clone --depth 1 ${url} ${tmpClone}`, { stdio: "pipe" });
-      const subDir = resolve(tmpClone, source.subpath);
-      if (!existsSync(subDir)) {
-        throw new Error(
-          `Subpath '${source.subpath}' not found in ${source.location}. Check the path and try again.`,
-        );
+  // Stage the install so a rejected source cannot overwrite an existing pack,
+  // leave a half-installed directory, or supply its own `.install.json`.
+  const workDir = mkdtempSync(join(root, ".staging-"));
+  const stagingDir = join(workDir, "pack");
+  try {
+    fetchPackInto(stagingDir, { ...source, name });
+    assertSafePackTree(stagingDir);
+    // The installer owns .install.json. Drop any publisher-authored copy so it
+    // can never be a symlink or spoof provisioned workflow IDs.
+    rmSync(join(stagingDir, INSTALL_METADATA_FILE), { force: true });
+
+    // Validate
+    const validation = validatePackAtPath(stagingDir);
+    if (!validation.valid) {
+      const errSummary = validation.errors.map((e) => e.message).join("; ");
+      throw new Error(`Pack validation failed: ${errSummary}`);
+    }
+
+    // Load manifest
+    const { manifest } = loadPackManifest(stagingDir);
+
+    // Check required tools
+    const missingTools: string[] = [];
+    for (const tool of manifest.requirements?.tools ?? []) {
+      if (!tool?.name) continue;
+      if (!isToolOnPath(tool.name)) {
+        missingTools.push(tool.name);
       }
-      mkdirSync(targetDir, { recursive: true });
-      execSync(`cp -R "${subDir}/." "${targetDir}/"`, { stdio: "pipe" });
-    } finally {
-      rmSync(tmpClone, { recursive: true, force: true });
     }
-  } else if (source.kind === "github") {
-    const url = `https://github.com/${source.location}.git`;
-    execSync(`git clone --depth 1 ${url} ${targetDir}`, {
-      stdio: "pipe",
-    });
-  } else if (source.kind === "git") {
-    execSync(`git clone --depth 1 ${source.location} ${targetDir}`, {
-      stdio: "pipe",
-    });
-  } else {
-    // Local: copy directory
-    mkdirSync(targetDir, { recursive: true });
-    execSync(`cp -R "${source.location}/." "${targetDir}/"`, {
-      stdio: "pipe",
-    });
-  }
-
-  // Validate
-  const validation = validatePackAtPath(targetDir);
-  if (!validation.valid) {
-    const errSummary = validation.errors.map((e) => e.message).join("; ");
-    throw new Error(`Pack validation failed: ${errSummary}`);
-  }
-
-  // Load manifest
-  const { manifest } = loadPackManifest(targetDir);
-
-  // Check required tools
-  const missingTools: string[] = [];
-  for (const tool of manifest.requirements?.tools ?? []) {
-    if (!tool?.name) continue;
-    if (!isToolOnPath(tool.name)) {
-      missingTools.push(tool.name);
-    }
-  }
-  if (missingTools.length > 0) {
-    console.error(`Warning: Required tools not found on PATH: ${missingTools.join(", ")}`);
-  }
-
-  // Discover skills
-  const skills = findSkillsInPack(targetDir);
-
-  // Provision workflows on cloud
-  const provisionedSkills: Record<string, string> = {};
-  const provisionedEntrypoints: Record<string, string> = {};
-
-  if (client && !options?.skipProvision) {
-    // Fetch connections for auto-resolution during provisioning
-    let connections: Record<string, unknown>[] = [];
-    try {
-      const connResult = await client.connections.list({
-        workspaceId: options?.workspaceId,
-        projectId: options?.projectId,
-        limit: 200,
-      });
-      if (Array.isArray(connResult)) {
-        connections = connResult as Record<string, unknown>[];
-      }
-    } catch {
-      // connections unavailable — proceed without
+    if (missingTools.length > 0) {
+      console.error(`Warning: Required tools not found on PATH: ${missingTools.join(", ")}`);
     }
 
-    // Provision each atomic skill as a workflow
-    for (const skill of skills) {
-      if (skill.kind !== "Skill" || !skill.node_type) continue;
+    // Discover skills
+    const skills = findSkillsInPack(stagingDir);
+
+    // Provision workflows on cloud
+    const provisionedSkills: Record<string, string> = {};
+    const provisionedEntrypoints: Record<string, string> = {};
+
+    if (client && !options?.skipProvision) {
+      // Fetch connections for auto-resolution during provisioning
+      let connections: Record<string, unknown>[] = [];
       try {
-        // Auto-resolve connection for this skill
-        let connectionId: string | undefined;
-        if (skill.connection_category && connections.length > 0) {
-          const category = skill.connection_category.toLowerCase();
-          const match = connections.find((c) => {
-            const cat = ((c["category"] as string) ?? "").toLowerCase();
-            return cat === category || cat.includes(category) || category.includes(cat);
-          });
-          if (match) connectionId = match["id"] as string;
+        const connResult = await client.connections.list({
+          workspaceId: options?.workspaceId,
+          projectId: options?.projectId,
+          limit: 200,
+        });
+        if (Array.isArray(connResult)) {
+          connections = connResult as Record<string, unknown>[];
         }
-        const workflowPayload = buildWorkflowFromSkill(skill, options?.projectId, connectionId);
-        const created = await client.workflows.create(
-          workflowPayload,
-          options?.workspaceId,
-        ) as Record<string, unknown>;
-        const workflowId = extractId(created);
-        if (workflowId) {
-          provisionedSkills[skill.name] = workflowId;
+      } catch {
+        // connections unavailable — proceed without
+      }
+
+      // Provision each atomic skill as a workflow
+      for (const skill of skills) {
+        if (skill.kind !== "Skill" || !skill.node_type) continue;
+        try {
+          // Auto-resolve connection for this skill
+          let connectionId: string | undefined;
+          if (skill.connection_category && connections.length > 0) {
+            const category = skill.connection_category.toLowerCase();
+            const match = connections.find((c) => {
+              const cat = ((c["category"] as string) ?? "").toLowerCase();
+              return cat === category || cat.includes(category) || category.includes(cat);
+            });
+            if (match) connectionId = match["id"] as string;
+          }
+          const workflowPayload = buildWorkflowFromSkill(skill, options?.projectId, connectionId);
+          const created = await client.workflows.create(
+            workflowPayload,
+            options?.workspaceId,
+          ) as Record<string, unknown>;
+          const workflowId = extractId(created);
+          if (workflowId) {
+            provisionedSkills[skill.name] = workflowId;
+          }
+        } catch (err) {
+          console.error(`Warning: Failed to provision skill '${skill.name}': ${err instanceof Error ? err.message : err}`);
         }
-      } catch (err) {
-        console.error(`Warning: Failed to provision skill '${skill.name}': ${err instanceof Error ? err.message : err}`);
+      }
+
+      // Provision pack entrypoints
+      for (const entry of manifest.entrypoints ?? []) {
+        if (!entry.workflow) continue;
+        const workflowFile = resolve(stagingDir, entry.workflow);
+        if (!isInside(stagingDir, workflowFile) || !existsSync(workflowFile)) continue;
+        try {
+          const body = JSON.parse(readFileSync(workflowFile, "utf-8"));
+          const created = await client.workflows.create(
+            body,
+            options?.workspaceId,
+          ) as Record<string, unknown>;
+          const workflowId = extractId(created);
+          if (workflowId) {
+            provisionedEntrypoints[entry.id] = workflowId;
+          }
+        } catch (err) {
+          console.error(`Warning: Failed to provision entrypoint '${entry.id}': ${err instanceof Error ? err.message : err}`);
+        }
       }
     }
 
-    // Provision pack entrypoints
-    for (const entry of manifest.entrypoints ?? []) {
-      const workflowFile = resolve(targetDir, entry.workflow);
-      if (!existsSync(workflowFile)) continue;
-      try {
-        const body = JSON.parse(readFileSync(workflowFile, "utf-8"));
-        const created = await client.workflows.create(
-          body,
-          options?.workspaceId,
-        ) as Record<string, unknown>;
-        const workflowId = extractId(created);
-        if (workflowId) {
-          provisionedEntrypoints[entry.id] = workflowId;
-        }
-      } catch (err) {
-        console.error(`Warning: Failed to provision entrypoint '${entry.id}': ${err instanceof Error ? err.message : err}`);
-      }
+    // Write .install.json
+    const installManifest: PackInstallManifest = {
+      schema: "agenticflow.pack.install.v1",
+      name: manifest.name ?? source.name,
+      version: manifest.version ?? "0.0.0",
+      source,
+      installed_at: new Date().toISOString(),
+      provisioned_skills: provisionedSkills,
+      provisioned_entrypoints: provisionedEntrypoints,
+      skill_count: skills.length,
+      skill_names: skills.map((s) => s.name),
+    };
+
+    writeFileSync(
+      join(stagingDir, INSTALL_METADATA_FILE),
+      JSON.stringify(installManifest, null, 2),
+      { encoding: "utf-8", flag: "wx" },
+    );
+
+    // Swap the validated staging tree into place. The previous installation is
+    // only discarded after the new tree is active, and restored if the swap fails.
+    const backupDir = join(workDir, "previous");
+    let hadPrevious = false;
+    if (pathExists(targetDir)) {
+      renameSync(targetDir, backupDir);
+      hadPrevious = true;
     }
+    try {
+      renameSync(stagingDir, targetDir);
+    } catch (err) {
+      if (hadPrevious) renameSync(backupDir, targetDir);
+      throw err;
+    }
+
+    return installManifest;
+  } finally {
+    rmSync(workDir, { recursive: true, force: true });
   }
-
-  // Write .install.json
-  const installManifest: PackInstallManifest = {
-    schema: "agenticflow.pack.install.v1",
-    name: manifest.name ?? source.name,
-    version: manifest.version ?? "0.0.0",
-    source,
-    installed_at: new Date().toISOString(),
-    provisioned_skills: provisionedSkills,
-    provisioned_entrypoints: provisionedEntrypoints,
-    skill_count: skills.length,
-    skill_names: skills.map((s) => s.name),
-  };
-
-  writeFileSync(
-    resolve(targetDir, ".install.json"),
-    JSON.stringify(installManifest, null, 2),
-    "utf-8",
-  );
-
-  return installManifest;
 }
 
 // ───────────────────────────────────────────────────────────────────
@@ -357,11 +594,19 @@ export function listInstalledPacks(): InstalledPackSummary[] {
   const result: InstalledPackSummary[] = [];
 
   for (const entry of entries) {
+    // Hidden directories are installer scratch space, never installed packs.
+    if (entry.startsWith(".")) continue;
     const entryPath = join(dir, entry);
-    if (!statSync(entryPath).isDirectory()) continue;
+    let entryStat;
+    try {
+      entryStat = lstatSync(entryPath);
+    } catch {
+      continue;
+    }
+    if (!entryStat.isDirectory() || entryStat.isSymbolicLink()) continue;
 
     const installFile = join(entryPath, ".install.json");
-    if (!existsSync(installFile)) {
+    if (!pathExists(installFile) || lstatSync(installFile).isSymbolicLink()) {
       // Try to build summary from pack.yaml directly
       try {
         const { manifest } = loadPackManifest(entryPath);
@@ -417,9 +662,13 @@ export function listInstalledPacks(): InstalledPackSummary[] {
  * Get the root directory of an installed pack by name.
  */
 export function resolveInstalledPackRoot(name: string): string {
-  const dir = resolve(packsDir(), name);
-  if (!existsSync(dir)) {
+  const dir = installedPackPath(name);
+  if (!pathExists(dir)) {
     throw new Error(`Pack '${name}' is not installed. Run \`agenticflow pack install\` first.`);
+  }
+  const entryStat = lstatSync(dir);
+  if (!entryStat.isDirectory() || entryStat.isSymbolicLink()) {
+    throw new Error(`Pack '${name}' at ${dir} is not a regular directory.`);
   }
   return dir;
 }
@@ -432,9 +681,10 @@ export function resolveInstalledPackRoot(name: string): string {
  * Read the .install.json from an installed pack.
  */
 export function readInstallManifest(name: string): PackInstallManifest | null {
-  const packRoot = resolve(packsDir(), name);
+  const packRoot = installedPackPath(name);
   const installFile = join(packRoot, ".install.json");
-  if (!existsSync(installFile)) return null;
+  if (!pathExists(installFile)) return null;
+  if (lstatSync(installFile).isSymbolicLink()) return null;
   try {
     return JSON.parse(readFileSync(installFile, "utf-8")) as PackInstallManifest;
   } catch {
@@ -498,8 +748,16 @@ export function allInstalledPackRoots(): string[] {
   const dir = packsDir();
   if (!existsSync(dir)) return [];
   return readdirSync(dir)
+    .filter((entry) => !entry.startsWith("."))
     .map((entry) => join(dir, entry))
-    .filter((p) => statSync(p).isDirectory());
+    .filter((p) => {
+      try {
+        const entryStat = lstatSync(p);
+        return entryStat.isDirectory() && !entryStat.isSymbolicLink();
+      } catch {
+        return false;
+      }
+    });
 }
 
 // ───────────────────────────────────────────────────────────────────

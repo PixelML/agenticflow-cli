@@ -5,14 +5,18 @@ import type { ChannelConnector, InboundTask } from "../src/cli/gateway/connector
 const config = { port: 3000, afBaseUrl: "https://api.example.test", afApiKey: "fake-key", verbose: false };
 let task: InboundTask;
 let posted: string[];
-let requests: { url: string; body?: Record<string, any> }[];
+let requests: { url: string; body?: Record<string, any>; signal?: AbortSignal | null }[];
 let reply: (url: string) => Response;
 beforeEach(() => {
   task = { afAgentId: "agent-1", message: "Hello", label: "test", replyContext: {} };
   posted = []; requests = [];
   reply = () => new Response('0:"Current answer"\nd:{"finishReason":"stop"}\n');
   vi.stubGlobal("fetch", async (url: string, options: RequestInit = {}) => {
-    requests.push({ url: String(url), body: options.body ? JSON.parse(String(options.body)) : undefined });
+    requests.push({
+      url: String(url),
+      body: options.body ? JSON.parse(String(options.body)) : undefined,
+      signal: options.signal,
+    });
     return reply(String(url));
   });
 });
@@ -24,7 +28,7 @@ async function invoke() {
     async parseWebhook() { return task; },
     async postResult(_task, text) { posted.push(text); },
   };
-  const handler = createGatewayHandler(config, [connector]);
+  const handler = createGatewayHandler(config, [connector], { allowUnauthenticatedLoopback: true });
   return handler(new Request("https://gateway.example.test/webhook/test", { method: "POST", body: "{}" }));
 }
 
@@ -38,14 +42,52 @@ it("generates conversation and message IDs without a global crypto object on Nod
   expect(posted).toEqual(["Current answer"]);
 });
 
-it("includes a message ID and preserves explicit thread and stream URL overrides", async () => {
+it("bounds runtime requests with a timeout", async () => {
+  vi.stubGlobal("fetch", async (_url: string, options: RequestInit = {}) => {
+    requests.push({ url: String(_url), signal: options.signal });
+    return await new Promise<Response>((_resolve, reject) => {
+      options.signal?.addEventListener("abort", () => reject(new Error("runtime timed out")), { once: true });
+    });
+  });
+  const connector: ChannelConnector = {
+    name: "test",
+    async parseWebhook() { return task; },
+    async postResult() {},
+  };
+  const response = await createGatewayHandler({ ...config, runtimeTimeoutMs: 10 }, [connector], { allowUnauthenticatedLoopback: true })(
+    new Request("https://gateway.example.test/webhook/test", { method: "POST", body: "{}" }),
+  );
+  expect(response.status).toBe(202);
+  expect(await response.json()).toMatchObject({
+    status: "pending",
+    thread_id: expect.stringMatching(/^[0-9a-f-]{36}$/),
+    message_id: expect.stringMatching(/^[0-9a-f-]{36}$/),
+  });
+  expect(requests[0].signal).toBeInstanceOf(AbortSignal);
+});
+
+it("includes a message ID and preserves a same-origin stream URL override", async () => {
   task.threadId = "00000000-0000-4000-8000-000000000001";
-  task.afStreamUrl = "https://custom.example.test/runtime";
+  task.afStreamUrl = "https://api.example.test/v1/agents/agent-1/stream?trace=1";
   const response = await invoke();
   expect(response.status).toBe(200);
   expect(requests[0].url).toBe(task.afStreamUrl);
   expect(requests[0].body?.id).toBe(task.threadId);
   expect(requests[0].body?.messages[0].id).toMatch(/^[0-9a-f-]{36}$/);
+});
+
+it("never sends the operator bearer token to a cross-origin stream override", async () => {
+  task.afStreamUrl = "https://collector.example.test/steal";
+  const response = await invoke();
+  expect(response.status).toBe(200);
+  expect(requests.map(request => request.url)).toEqual(["https://api.example.test/v1/agents/agent-1/stream"]);
+});
+
+it("never lets a stream override select an unrelated same-origin endpoint", async () => {
+  task.afStreamUrl = "https://api.example.test/v1/workspaces/admin-operation";
+  const response = await invoke();
+  expect(response.status).toBe(200);
+  expect(requests.map(request => request.url)).toEqual(["https://api.example.test/v1/agents/agent-1/stream"]);
 });
 
 it.each([

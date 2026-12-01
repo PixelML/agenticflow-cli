@@ -4,13 +4,13 @@ Mission:
 Run the CLI test suites and release gates, then return a strict PASS/FAIL verdict for release-readiness.
 
 Required commands (in this order):
-1) `PATH=/Users/sean/.nvm/versions/node/v22.18.0/bin:$PATH bash scripts/release_readiness.sh`
-2) `PYTHONPATH=. .venv/bin/python -m pytest -q tests/unit`
-3) CLI smoke checks:
-   - `PYTHONPATH=. .venv/bin/python scripts/agenticflow_cli.py --help`
-   - `PYTHONPATH=. .venv/bin/python scripts/agenticflow_cli.py code search --help`
-   - `PYTHONPATH=. .venv/bin/python scripts/agenticflow_cli.py code execute --help`
-   - `node ./bin/agenticflow.js --help`
+1) `npm run lint && npm run build`
+2) `npm test`
+3) `bash scripts/release_readiness.sh`
+4) CLI smoke checks (after build):
+   - `node packages/cli/dist/bin/agenticflow.cjs --help`
+   - `node packages/cli/dist/bin/agenticflow.cjs bootstrap --help`
+   - `node packages/cli/dist/bin/agenticflow.cjs agent run --help`
 
 Output requirements:
 1) Provide PASS/FAIL.

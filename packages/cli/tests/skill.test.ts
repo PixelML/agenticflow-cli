@@ -1,5 +1,5 @@
 import { describe, it, expect } from "vitest";
-import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
+import { mkdtempSync, mkdirSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
 import {
@@ -7,6 +7,7 @@ import {
   findSkillsInPack,
   buildWorkflowFromSkill,
   resolveSkillByName,
+  resolvePackScript,
   type SkillDefinition,
 } from "../src/cli/skill.js";
 
@@ -174,6 +175,57 @@ node_type: llm
       rmSync(packDir, { recursive: true, force: true });
     }
   });
+
+  it("does not scan a skills directory that is a symbolic link", () => {
+    const parent = makeTempDir("pack-linked-skills-");
+    try {
+      const packDir = join(parent, "pack");
+      const outside = join(parent, "outside-skills");
+      mkdirSync(join(outside, "skill-a"), { recursive: true });
+      mkdirSync(packDir);
+      writeYaml(join(outside, "skill-a"), "skill.yaml", "kind: Skill\nname: skill-a\nnode_type: llm\n");
+      symlinkSync(outside, join(packDir, "skills"));
+      expect(findSkillsInPack(packDir)).toEqual([]);
+    } finally {
+      rmSync(parent, { recursive: true, force: true });
+    }
+  });
+});
+
+describe("resolvePackScript", () => {
+  it("resolves a local script inside the pack", () => {
+    const packDir = makeTempDir("pack-script-");
+    try {
+      const skillDir = join(packDir, "skills", "pipeline");
+      mkdirSync(skillDir, { recursive: true });
+      mkdirSync(join(packDir, "scripts"), { recursive: true });
+      writeFileSync(join(packDir, "scripts", "format.sh"), "#!/usr/bin/env bash\n", "utf-8");
+
+      expect(resolvePackScript(skillDir, "scripts/format.sh"))
+        .toBe(realpathSync(join(packDir, "scripts", "format.sh")));
+    } finally {
+      rmSync(packDir, { recursive: true, force: true });
+    }
+  });
+
+  it("rejects scripts outside the pack, including symlink escapes", () => {
+    const parent = makeTempDir("pack-script-escape-");
+    try {
+      const packDir = join(parent, "pack");
+      const skillDir = join(packDir, "skills", "pipeline");
+      mkdirSync(skillDir, { recursive: true });
+      const outside = join(parent, "outside.sh");
+      writeFileSync(outside, "exit 0\n", "utf-8");
+      symlinkSync(outside, join(skillDir, "linked.sh"));
+
+      expect(() => resolvePackScript(skillDir, "../../../outside.sh"))
+        .toThrow(/outside its pack/i);
+      expect(() => resolvePackScript(skillDir, "skills/pipeline/linked.sh"))
+        .toThrow(/outside its pack/i);
+    } finally {
+      rmSync(parent, { recursive: true, force: true });
+    }
+  });
 });
 
 describe("buildWorkflowFromSkill", () => {
@@ -319,6 +371,37 @@ node_type: llm
       expect(resolved).toBeNull();
     } finally {
       rmSync(packDir, { recursive: true, force: true });
+    }
+  });
+
+  it("does not resolve a skill through a symlinked skills directory", () => {
+    const parent = makeTempDir("resolve-linked-skills-");
+    try {
+      const packDir = join(parent, "pack");
+      const outside = join(parent, "outside-skills");
+      mkdirSync(join(outside, "escaped"), { recursive: true });
+      mkdirSync(packDir);
+      writeYaml(join(outside, "escaped"), "skill.yaml", "kind: Skill\nname: escaped\nnode_type: llm\n");
+      symlinkSync(outside, join(packDir, "skills"));
+      expect(resolveSkillByName("escaped", [packDir])).toBeNull();
+    } finally {
+      rmSync(parent, { recursive: true, force: true });
+    }
+  });
+
+  it("does not resolve a symlink or traversal outside the skills directory", () => {
+    const parent = makeTempDir("resolve-skill-escape-");
+    try {
+      const packDir = join(parent, "pack");
+      const outside = join(parent, "outside-skill");
+      mkdirSync(join(packDir, "skills"), { recursive: true });
+      mkdirSync(outside);
+      writeYaml(outside, "skill.yaml", "kind: Skill\nname: outside\nnode_type: llm\n");
+      symlinkSync(outside, join(packDir, "skills", "linked"));
+      expect(resolveSkillByName("linked", [packDir])).toBeNull();
+      expect(resolveSkillByName("../outside-skill", [packDir])).toBeNull();
+    } finally {
+      rmSync(parent, { recursive: true, force: true });
     }
   });
 

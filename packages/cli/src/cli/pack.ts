@@ -1,5 +1,5 @@
-import { existsSync, mkdirSync, readFileSync, readdirSync, writeFileSync } from "node:fs";
-import { dirname, relative, resolve } from "node:path";
+import { existsSync, lstatSync, mkdirSync, readFileSync, readdirSync, writeFileSync } from "node:fs";
+import { dirname, isAbsolute, relative, resolve, sep } from "node:path";
 import { parse as parseYaml } from "yaml";
 
 export type PackMode = "local" | "cloud" | "hybrid";
@@ -70,6 +70,32 @@ function rel(root: string, absolutePath: string): string {
   return value.length === 0 ? "." : value;
 }
 
+/** True when `absolutePath` stays inside `root` after path resolution. */
+function isWithin(root: string, absolutePath: string): boolean {
+  const value = relative(root, absolutePath);
+  return value.length === 0 || (!value.startsWith("..") && !isAbsolute(value));
+}
+
+function isSymlink(target: string): boolean {
+  try {
+    return lstatSync(target).isSymbolicLink();
+  } catch {
+    return false;
+  }
+}
+
+/** Return the first symbolic-link component from `root` through `candidate`. */
+function findSymlinkComponent(root: string, candidate: string): string | null {
+  let current = resolve(root);
+  if (isSymlink(current)) return current;
+  for (const part of relative(current, resolve(candidate)).split(sep)) {
+    if (!part) continue;
+    current = resolve(current, part);
+    if (isSymlink(current)) return current;
+  }
+  return null;
+}
+
 function addError(summary: PackValidationSummary, code: string, message: string, path?: string): void {
   summary.errors.push({ code, message, path });
 }
@@ -99,6 +125,10 @@ export function loadPackManifest(rootPath: string): { filePath: string; manifest
   if (!filePath) {
     throw new Error(`pack.yaml not found in ${rootPath}`);
   }
+  const link = findSymlinkComponent(rootPath, filePath);
+  if (link) {
+    throw new Error(`pack manifest may not traverse a symbolic link: ${link}`);
+  }
   const raw = readFileSync(filePath, "utf-8");
   return {
     filePath,
@@ -120,6 +150,15 @@ function parseJsonFile(filePath: string): Record<string, unknown> | null {
 function validateWorkflowFile(summary: PackValidationSummary, packRoot: string, workflowPath: string): void {
   summary.checks += 1;
   const absolute = resolve(packRoot, workflowPath);
+  if (!isWithin(packRoot, absolute)) {
+    addError(summary, "PACK_PATH_ESCAPES_ROOT", "Workflow path must stay inside the pack root.", workflowPath);
+    return;
+  }
+  const workflowLink = findSymlinkComponent(packRoot, absolute);
+  if (workflowLink) {
+    addError(summary, "PACK_PATH_SYMLINK", "Workflow file may not traverse a symbolic link.", rel(packRoot, workflowLink));
+    return;
+  }
   if (!existsSync(absolute)) {
     addError(summary, "PACK_WORKFLOW_MISSING", "Workflow file is missing.", rel(packRoot, absolute));
     return;
@@ -144,6 +183,15 @@ function validateWorkflowFile(summary: PackValidationSummary, packRoot: string, 
 function validateInputFile(summary: PackValidationSummary, packRoot: string, inputPath: string): void {
   summary.checks += 1;
   const absolute = resolve(packRoot, inputPath);
+  if (!isWithin(packRoot, absolute)) {
+    addError(summary, "PACK_PATH_ESCAPES_ROOT", "Default input path must stay inside the pack root.", inputPath);
+    return;
+  }
+  const inputLink = findSymlinkComponent(packRoot, absolute);
+  if (inputLink) {
+    addError(summary, "PACK_PATH_SYMLINK", "Default input file may not traverse a symbolic link.", rel(packRoot, inputLink));
+    return;
+  }
   if (!existsSync(absolute)) {
     addError(summary, "PACK_INPUT_MISSING", "Default input file is missing.", rel(packRoot, absolute));
     return;
@@ -157,6 +205,15 @@ function validateInputFile(summary: PackValidationSummary, packRoot: string, inp
 function validateContractFile(summary: PackValidationSummary, packRoot: string, contractPath: string, name: string): void {
   summary.checks += 1;
   const absolute = resolve(packRoot, contractPath);
+  if (!isWithin(packRoot, absolute)) {
+    addError(summary, "PACK_PATH_ESCAPES_ROOT", `${name} contract path must stay inside the pack root.`, contractPath);
+    return;
+  }
+  const contractLink = findSymlinkComponent(packRoot, absolute);
+  if (contractLink) {
+    addError(summary, "PACK_PATH_SYMLINK", `${name} contract file may not traverse a symbolic link.`, rel(packRoot, contractLink));
+    return;
+  }
   if (!existsSync(absolute)) {
     addError(summary, "PACK_CONTRACT_MISSING", `${name} contract file is missing.`, rel(packRoot, absolute));
   }
@@ -168,6 +225,11 @@ function validateToolBindings(summary: PackValidationSummary, packRoot: string):
     addWarning(summary, "PACK_TOOLS_DIR_MISSING", "tools/ directory is missing.", "tools/");
     return;
   }
+  const toolsLink = findSymlinkComponent(packRoot, toolsDir);
+  if (toolsLink) {
+    addError(summary, "PACK_PATH_SYMLINK", "tools/ may not traverse a symbolic link.", rel(packRoot, toolsLink));
+    return;
+  }
   const bindings = readdirSync(toolsDir).filter((name) => name.endsWith(".tool.yaml") || name.endsWith(".tool.yml"));
   if (bindings.length === 0) {
     addWarning(summary, "PACK_TOOL_BINDINGS_EMPTY", "No tool binding files found (*.tool.yaml).", "tools/");
@@ -177,6 +239,11 @@ function validateToolBindings(summary: PackValidationSummary, packRoot: string):
   for (const binding of bindings) {
     summary.checks += 1;
     const absolute = resolve(toolsDir, binding);
+    const bindingLink = findSymlinkComponent(packRoot, absolute);
+    if (bindingLink) {
+      addError(summary, "PACK_PATH_SYMLINK", "Tool binding may not traverse a symbolic link.", rel(packRoot, bindingLink));
+      continue;
+    }
     try {
       const parsed = parseYaml(readFileSync(absolute, "utf-8"));
       if (!isRecord(parsed) || typeof parsed["tool"] !== "string" || !("cmd" in parsed)) {
@@ -302,7 +369,7 @@ export function packTemplateFiles(packName: string): Record<string, string> {
     "pack.yaml": [
       "apiVersion: pixelml.ai/pack/v1",
       "kind: Pack",
-      `name: ${packName}`,
+      `name: ${JSON.stringify(packName)}`,
       "version: 0.1.0",
       "description: Video editing automation pack",
       "",
@@ -461,6 +528,13 @@ export function scaffoldPack(targetPath: string, files: Record<string, string>, 
 
   for (const [relativePath, content] of Object.entries(files)) {
     const absolute = resolve(root, relativePath);
+    if (!isWithin(root, absolute)) {
+      throw new Error(`Scaffold path '${relativePath}' resolves outside ${root}.`);
+    }
+    const link = findSymlinkComponent(root, absolute);
+    if (link) {
+      throw new Error(`Refusing to write through symbolic link '${link}'.`);
+    }
     mkdirSync(dirname(absolute), { recursive: true });
     if (existsSync(absolute) && !force) {
       skipped.push(relativePath);

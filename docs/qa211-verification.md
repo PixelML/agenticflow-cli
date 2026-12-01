@@ -37,9 +37,29 @@ Packed SDK and CLI tarballs installed into a clean consumer with Node 18 and `--
 
 Run `npm run check` for lint, TypeScript build and both full Vitest suites. CI runs this on Node 20/22/24. Existing skipped/TODO cases remain explicit; this audit does not claim exhaustive proof that no other defect exists.
 
+## Hardening found while checking the wider surface
+
+These were not QA #211 failures, but they were confirmed defects or unsafe behaviours in code the QA flows exercise:
+
+- Pack install now stages to a temporary location and swaps atomically, so a failed or interrupted install cannot leave a half-written pack. Pack metadata cannot spoof another pack identity, and traversal, absolute paths, symlinks and unsafe YAML/subpaths are rejected.
+- Git error output redacts credentials and token formats before it reaches logs.
+- Policy is evaluated before any credentialed generic call, and malformed policy fails closed.
+- Credential files are written with private permissions and symlink targets are refused.
+- The release workflow validates SemVer input and avoids unsafe shell interpolation.
+- Gateway callbacks resolve DNS and reject private/loopback/link-local destinations (SSRF), pin the socket to the validated address, block redirects, cap inbound bodies and runtime responses during streaming, enforce exact routes, and require webhook authentication. Direct `createGatewayHandler()` deploys fail closed unless a shared secret or provider signature is configured.
+- Runtime timeouts return HTTP 202 with `pending`, `thread_id` and `message_id` instead of a false completion. Provider errors are mapped to safe callback errors.
+- Linear verifies HMAC signatures, checks delivery freshness and rejects replayed deliveries; gateway-written comments are marked so they cannot start an agent loop.
+- Skill and script resolution rejects traversal and symlinks.
+- API-key resolution prefers `AGENTICFLOW_API_KEY` and falls back to `AGENTICFLOW_PUBLIC_API_KEY`, and a blank exported value is treated as absent instead of blocking the fallback or sending an empty bearer token. The SDK applies the same rule to keys and workspace/project values.
+- The Gateway health endpoint no longer discloses the configured runtime base URL.
+
 ## Final results
 
-- Node 20.20.2, 22.23.5 and 24.23.0: `npm run check` passed (lint, build, 784 CLI tests and 266 SDK tests per runtime).
-- Existing deferred cases: 7 skipped CLI tests, 4 CLI TODO and 3 SDK TODO; no new skips were added to conceal failures.
-- Independent final review: 57 targeted Gateway/run regressions passed; no remaining blocking findings in the reviewed scope.
-- `git diff --check` passed. The branch is ready for review; publishing and backend/DEV checks remain separate.
+- Node 22.17.0 on macOS: `npm run lint`, `npm run build` and `npm test` passed. CLI: 905 passed, 7 skipped, 4 todo. SDK: 268 passed, 3 todo. Targeted Gateway, pack, policy and skill suites: 195 passed.
+- `npm audit --omit=dev`: 0 vulnerabilities.
+- `bash scripts/release_readiness.sh --skip-install`: passed (lint, build, both test suites, production dependency audit and built-CLI smoke).
+- Native mock smoke harness: 8/8 passed (fake-key bootstrap/doctor rejection, PixelML 401 propagation, Gateway public-bind refusal, health, unsigned webhook, suffix routing, private callback blocking).
+- `git diff --check` passed. Existing deferred cases remain 7 skipped CLI, 4 CLI todo and 3 SDK todo; no new skips were added to hide failures.
+- Stale agent-facing docs that referenced an old Python CLI or a different absolute workspace were corrected or marked historical.
+
+The branch is ready for review. Publishing to npm, the designated production QA account, backend model rewriting and the DEV MCP endpoint remain external checks; this run did not perform them.

@@ -13,7 +13,7 @@
  */
 
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
-import { randomUUID } from "node:crypto";
+import { randomUUID, timingSafeEqual } from "node:crypto";
 import { parseStreamLine } from "@pixelml/agenticflow-sdk";
 import type { ChannelConnector, InboundTask } from "./connector.js";
 
@@ -22,6 +22,80 @@ export interface GatewayConfig {
   afBaseUrl: string;
   afApiKey: string;
   verbose: boolean;
+  /** Interface to bind. Defaults to loopback so a local gateway is not public. */
+  listenHost?: string;
+  /**
+   * Shared secret for gateway-authenticated webhooks. Mandatory for public
+   * binds unless every connector verifies its provider signature instead.
+   */
+  webhookSecret?: string;
+  /** Maximum inbound request body size in bytes. */
+  maxBodyBytes?: number;
+  /** Maximum runtime stream/history response size in bytes. */
+  maxRuntimeResponseBytes?: number;
+  /** Maximum duration of each runtime request. Defaults to ten minutes. */
+  runtimeTimeoutMs?: number;
+}
+
+export interface GatewayHandlerOptions {
+  /**
+   * Allow a loopback-only handler without a shared secret. `startGateway`
+   * supplies this for its default local bind; direct serverless handlers do
+   * not get this exemption and must configure authentication.
+   */
+  allowUnauthenticatedLoopback?: boolean;
+}
+
+const DEFAULT_BODY_LIMIT = 1024 * 1024;
+const DEFAULT_RUNTIME_RESPONSE_LIMIT = 8 * 1024 * 1024;
+const DEFAULT_RUNTIME_TIMEOUT_MS = 10 * 60 * 1000;
+
+function bodyLimit(config: GatewayConfig): number {
+  return config.maxBodyBytes ?? DEFAULT_BODY_LIMIT;
+}
+
+function runtimeLimit(config: GatewayConfig): number {
+  return config.maxRuntimeResponseBytes ?? DEFAULT_RUNTIME_RESPONSE_LIMIT;
+}
+
+function runtimeTimeout(config: GatewayConfig): number {
+  return config.runtimeTimeoutMs ?? DEFAULT_RUNTIME_TIMEOUT_MS;
+}
+
+function gatewaySecretRequired(connector: ChannelConnector): boolean {
+  return connector.webhookAuth !== "provider-signature";
+}
+
+class GatewayHttpError extends Error {
+  constructor(
+    message: string,
+    readonly status: number,
+    readonly details: Record<string, unknown> = {},
+  ) {
+    super(message);
+    this.name = "GatewayHttpError";
+  }
+}
+
+function isLoopbackHost(host: string): boolean {
+  const normalized = host.trim().toLowerCase().replace(/^\[|\]$/g, "");
+  return normalized === "localhost" || normalized === "::1" ||
+    normalized === "0:0:0:0:0:0:0:1" || normalized.startsWith("127.");
+}
+
+function secretsEqual(actual: string, expected: string): boolean {
+  const a = Buffer.from(actual);
+  const b = Buffer.from(expected);
+  return a.length === b.length && timingSafeEqual(a, b);
+}
+
+/** Check the shared gateway secret supplied as bearer token or X-Gateway-Secret. */
+function hasValidGatewaySecret(headers: Headers, secret: string): boolean {
+  const direct = headers.get("x-gateway-secret");
+  if (direct && secretsEqual(direct, secret)) return true;
+  const authorization = headers.get("authorization") ?? "";
+  const match = authorization.match(/^Bearer\s+(.+)$/i);
+  return Boolean(match && secretsEqual(match[1], secret));
 }
 
 function log(config: GatewayConfig, ...args: unknown[]) {
@@ -35,6 +109,66 @@ function authHeaders(config: GatewayConfig): Record<string, string> {
   };
 }
 
+const agentIdPattern = /^[A-Za-z0-9._-]{1,128}$/;
+
+/**
+ * Resolve the runtime stream endpoint.
+ *
+ * Paperclip metadata is publisher-writable, so it must never be allowed to
+ * redirect the operator's bearer token to another origin. Cross-origin
+ * overrides are ignored in favour of the configured AgenticFlow base URL.
+ */
+function resolveStreamUrl(config: GatewayConfig, task: InboundTask): string {
+  const baseUrl = config.afBaseUrl.replace(/\/+$/, "");
+  if (!agentIdPattern.test(task.afAgentId)) {
+    throw new GatewayHttpError("Required: invalid agent_id", 400);
+  }
+  const fallback = `${baseUrl}/v1/agents/${encodeURIComponent(task.afAgentId)}/stream`;
+  if (!task.afStreamUrl) return fallback;
+
+  let candidate: URL;
+  try {
+    candidate = new URL(task.afStreamUrl);
+  } catch {
+    return fallback;
+  }
+  const configured = new URL(baseUrl);
+  const expected = new URL(fallback);
+  if (
+    candidate.origin !== configured.origin ||
+    candidate.username ||
+    candidate.password ||
+    candidate.pathname !== expected.pathname
+  ) {
+    log(config, "Ignoring af_stream_url outside the configured runtime stream endpoint.");
+    return fallback;
+  }
+  return candidate.toString();
+}
+
+/** Read a fetch body with a hard byte cap so a runtime cannot exhaust memory. */
+async function readLimitedResponse(resp: Response, limit: number): Promise<string> {
+  if (!resp.body) return "";
+  const reader = resp.body.getReader();
+  const chunks: Uint8Array[] = [];
+  let total = 0;
+  try {
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      total += value.byteLength;
+      if (total > limit) {
+        await reader.cancel().catch(() => {});
+        throw new Error(`Runtime response was larger than the allowed ${limit} bytes.`);
+      }
+      chunks.push(value);
+    }
+  } finally {
+    reader.releaseLock();
+  }
+  return Buffer.concat(chunks.map((chunk) => Buffer.from(chunk))).toString("utf-8");
+}
+
 /**
  * Call the AF runtime: stream → extract thread_id → wait → fetch messages.
  * Returns the assistant's last message text.
@@ -44,7 +178,7 @@ async function callRuntime(
   task: InboundTask,
 ): Promise<{ text: string; threadId: string; pending?: boolean; messageId?: string }> {
   const baseUrl = config.afBaseUrl.replace(/\/+$/, "");
-  const streamUrl = task.afStreamUrl ?? `${baseUrl}/v1/agents/${task.afAgentId}/stream`;
+  const streamUrl = resolveStreamUrl(config, task);
 
   const uuidRe = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
   const requestThreadId = task.threadId && uuidRe.test(task.threadId)
@@ -52,87 +186,138 @@ async function callRuntime(
     : randomUUID();
   const messageId = randomUUID();
 
-  // 1. POST to stream endpoint
-  log(config, `Streaming to ${streamUrl} (thread: ${requestThreadId})`);
-
-  const resp = await fetch(streamUrl, {
-    method: "POST",
-    headers: authHeaders(config),
-    body: JSON.stringify({
-      id: requestThreadId,
-      messages: [{ id: messageId, role: "user", content: task.message }],
-    }),
+  const streamSignal = AbortSignal.timeout(runtimeTimeout(config));
+  let historySignal: AbortSignal | undefined;
+  let threadId = requestThreadId;
+  const runtimeError = (
+    message: string,
+    status = 502,
+    details: Record<string, unknown> = {},
+  ) => new GatewayHttpError(message, status, {
+    thread_id: threadId,
+    message_id: messageId,
+    ...details,
   });
 
-  if (!resp.ok) {
-    const err = await resp.text().catch(() => "");
-    throw new Error(`Runtime ${resp.status}: ${err.slice(0, 300)}`);
-  }
+  try {
+    // 1. POST to stream endpoint
+    log(config, `Streaming to ${streamUrl} (thread: ${requestThreadId})`);
 
-  // 2. Read stream — extract thread_id from first data line, collect text
-  const raw = await resp.text();
-  let threadId = requestThreadId;
-  const textParts: string[] = [];
-  let finishReason: string | undefined;
-  const pendingGatewayCalls = new Set<string>();
+    const resp = await fetch(streamUrl, {
+      method: "POST",
+      headers: authHeaders(config),
+      signal: streamSignal,
+      body: JSON.stringify({
+        id: requestThreadId,
+        messages: [{ id: messageId, role: "user", content: task.message }],
+      }),
+    });
 
-  for (const line of raw.split("\n")) {
-    const part = parseStreamLine(line);
-    if (!part) continue;
-    if (part.type === "error") {
-      throw new Error(`Runtime stream failed: ${typeof part.value === "string" ? part.value : JSON.stringify(part.value)}`);
+    if (!resp.ok) {
+      throw runtimeError(`Runtime stream failed with HTTP ${resp.status}.`);
     }
-    if (part.type === "finish" && part.value && typeof part.value === "object" && "finishReason" in part.value) {
-      finishReason = String(part.value.finishReason);
+
+    // 2. Read stream — extract thread_id from first data line, collect text
+    let raw: string;
+    try {
+      raw = await readLimitedResponse(resp, runtimeLimit(config));
+    } catch (err) {
+      if (err instanceof Error && err.message.startsWith("Runtime response was larger")) {
+        throw runtimeError(err.message);
+      }
+      throw err;
     }
-    if (part.type === "data" && Array.isArray(part.value)) {
-      const info = part.value.find(item => item?.type === "thread_info");
-      if (typeof info?.data?.thread_id === "string") threadId = info.data.thread_id;
-    }
-    if ((part.type === "toolCall" || part.type === "toolResult") && part.value && typeof part.value === "object") {
-      const tool = part.value as Record<string, unknown>;
-      if (part.type === "toolCall" && typeof tool.toolName === "string" && tool.toolName.startsWith("pixelml_") && typeof tool.toolCallId === "string") {
-        pendingGatewayCalls.add(tool.toolCallId);
-      } else if (part.type === "toolResult") {
-        const result = tool.result;
-        const status = result && typeof result === "object" ? (result as Record<string, unknown>).status : undefined;
-        if (!["pending", "queued", "running", "processing", "in_progress"].includes(String(status))) {
-          pendingGatewayCalls.delete(String(tool.toolCallId));
+    const textParts: string[] = [];
+    let finishReason: string | undefined;
+    const pendingGatewayCalls = new Set<string>();
+
+    for (const line of raw.split("\n")) {
+      const part = parseStreamLine(line);
+      if (!part) continue;
+      if (part.type === "error") {
+        throw runtimeError("Runtime stream reported an error.");
+      }
+      if (part.type === "finish" && part.value && typeof part.value === "object" && "finishReason" in part.value) {
+        finishReason = String(part.value.finishReason);
+      }
+      if (part.type === "data" && Array.isArray(part.value)) {
+        const info = part.value.find(item => item?.type === "thread_info");
+        if (typeof info?.data?.thread_id === "string") threadId = info.data.thread_id;
+      }
+      if ((part.type === "toolCall" || part.type === "toolResult") && part.value && typeof part.value === "object") {
+        const tool = part.value as Record<string, unknown>;
+        if (part.type === "toolCall" && typeof tool.toolName === "string" && tool.toolName.startsWith("pixelml_") && typeof tool.toolCallId === "string") {
+          pendingGatewayCalls.add(tool.toolCallId);
+        } else if (part.type === "toolResult") {
+          const result = tool.result;
+          const status = result && typeof result === "object" ? (result as Record<string, unknown>).status : undefined;
+          if (!["pending", "queued", "running", "processing", "in_progress"].includes(String(status))) {
+            pendingGatewayCalls.delete(String(tool.toolCallId));
+          }
         }
       }
+      if (part.type === "textDelta" && typeof part.value === "string") textParts.push(part.value);
     }
-    if (part.type === "textDelta" && typeof part.value === "string") textParts.push(part.value);
-  }
 
-  if (finishReason === "error" || finishReason === "length") {
-    throw new Error(`Runtime stream did not complete successfully (${finishReason}).`);
-  }
-  if (pendingGatewayCalls.size > 0) return { text: "", threadId, pending: true, messageId };
-
-  // 3. If we got text from the stream, use it directly (faster)
-  if (textParts.length > 0) {
-    if (finishReason !== "stop") throw new Error("Runtime stream ended without a successful completion event.");
-    return { text: textParts.join(""), threadId };
-  }
-
-  // 4. Fallback: fetch messages from thread API (works even if stream parsing fails)
-  log(config, `Fetching messages from thread ${threadId}`);
-  const msgResp = await fetch(`${baseUrl}/v1/agent-threads/${encodeURIComponent(threadId)}/messages`, {
-    headers: authHeaders(config),
-  });
-  if (!msgResp.ok) throw new Error(`Runtime message history failed with HTTP ${msgResp.status}.`);
-  const history = (await msgResp.json()) as { messages?: Array<{ id?: string; role: string; content: string }> };
-  const messages = Array.isArray(history?.messages) ? history.messages : [];
-  const current = messages.findIndex(message => message.id === messageId && message.role === "user");
-  if (current >= 0) {
-    let answer: string | undefined;
-    for (const message of messages.slice(current + 1)) {
-      if (message.role === "user") break;
-      if (message.role === "assistant" && typeof message.content === "string") answer = message.content;
+    if (finishReason === "error" || finishReason === "length") {
+      throw runtimeError(`Runtime stream did not complete successfully (${finishReason}).`);
     }
-    if (answer !== undefined) return { text: answer, threadId };
+    if (pendingGatewayCalls.size > 0) return { text: "", threadId, pending: true, messageId };
+
+    // 3. If we got text from the stream, use it directly (faster)
+    if (textParts.length > 0) {
+      if (finishReason !== "stop") {
+        throw runtimeError("Runtime stream ended without a successful completion event.");
+      }
+      return { text: textParts.join(""), threadId };
+    }
+
+    // 4. Fallback: fetch messages from thread API (works even if stream parsing fails)
+    log(config, `Fetching messages from thread ${threadId}`);
+    historySignal = AbortSignal.timeout(runtimeTimeout(config));
+    const msgResp = await fetch(`${baseUrl}/v1/agent-threads/${encodeURIComponent(threadId)}/messages`, {
+      headers: authHeaders(config),
+      signal: historySignal,
+    });
+    if (!msgResp.ok) {
+      throw runtimeError(`Runtime message history failed with HTTP ${msgResp.status}.`);
+    }
+    let historyBody: string;
+    try {
+      historyBody = await readLimitedResponse(msgResp, runtimeLimit(config));
+    } catch (err) {
+      if (err instanceof Error && err.message.startsWith("Runtime response was larger")) {
+        throw runtimeError(err.message);
+      }
+      throw err;
+    }
+    const history = JSON.parse(historyBody) as { messages?: Array<{ id?: string; role: string; content: string }> };
+    const messages = Array.isArray(history?.messages) ? history.messages : [];
+    const current = messages.findIndex(message => message.id === messageId && message.role === "user");
+    if (current >= 0) {
+      let answer: string | undefined;
+      for (const message of messages.slice(current + 1)) {
+        if (message.role === "user") break;
+        if (message.role === "assistant" && typeof message.content === "string") answer = message.content;
+      }
+      if (answer !== undefined) return { text: answer, threadId };
+    }
+    throw runtimeError("Runtime returned no completed answer for this message.");
+  } catch (err) {
+    if (err instanceof GatewayHttpError) throw err;
+    const timedOut = streamSignal.aborted || historySignal?.aborted === true;
+    throw new GatewayHttpError(
+      timedOut
+        ? "Runtime is still pending after the request timeout."
+        : "Runtime request failed after it was sent.",
+      timedOut ? 202 : 502,
+      {
+        status: timedOut ? "pending" : "indeterminate",
+        thread_id: threadId,
+        message_id: messageId,
+      },
+    );
   }
-  throw new Error("Runtime returned no completed answer for this message.");
 }
 
 /**
@@ -142,6 +327,7 @@ async function callRuntime(
 export function createGatewayHandler(
   config: GatewayConfig,
   connectors: ChannelConnector[],
+  options: GatewayHandlerOptions = {},
 ): (req: Request) => Promise<Response> {
   const connectorMap = new Map(connectors.map((c) => [c.name, c]));
 
@@ -159,20 +345,31 @@ export function createGatewayHandler(
         status: "ok",
         gateway: "agenticflow",
         connectors: connectors.map((c) => c.name),
-        runtime: config.afBaseUrl,
       });
     }
 
-    const match = url.pathname.match(/^\/webhook\/([a-z0-9_-]+)/);
+    const match = url.pathname.match(/^\/webhook\/([a-z0-9_-]+)\/?$/);
     if (req.method === "POST" && match) {
       const name = match[1];
       const connector = connectorMap.get(name);
       if (!connector) {
         return json({ error: `Unknown channel: ${name}`, available: [...connectorMap.keys()] }, 404);
       }
+      if (gatewaySecretRequired(connector)) {
+        if (!config.webhookSecret && !options.allowUnauthenticatedLoopback) {
+          return json({ error: "Gateway webhook authentication is not configured." }, 503);
+        }
+        if (config.webhookSecret && !hasValidGatewaySecret(req.headers, config.webhookSecret)) {
+          return json({ error: "Unauthorized" }, 401);
+        }
+      }
 
       try {
-        const body = await req.text();
+        const declaredLength = Number(req.headers.get("content-length") ?? "0");
+        if (Number.isFinite(declaredLength) && declaredLength > bodyLimit(config)) {
+          return json({ error: "Request body too large" }, 413);
+        }
+        const body = await readLimitedText(req, bodyLimit(config));
 
         // Validate JSON before passing to connector
         if (!body || !body.trim()) {
@@ -185,7 +382,21 @@ export function createGatewayHandler(
         const headers: Record<string, string | string[] | undefined> = {};
         req.headers.forEach((v, k) => { headers[k] = v; });
 
-        const task = await connector.parseWebhook(headers, body);
+        let task: InboundTask | null;
+        try {
+          task = await connector.parseWebhook(headers, body);
+        } catch (err) {
+          const msg = err instanceof Error ? err.message : String(err);
+          log(config, `[${name}] Webhook rejected: ${msg}`);
+          const status = msg.includes("Unauthorized") ? 401
+            : msg.includes("Required") || msg.includes("Missing") ||
+                msg.includes("missing") || msg.includes("Invalid") ||
+                msg.includes("too large") || msg.includes("Refusing callback") ||
+                msg.includes("callback_url")
+              ? 400
+              : 502;
+          return json({ error: status === 502 ? "Webhook processing failed." : msg }, status);
+        }
         if (!task) return json({ status: "skipped", channel: name });
 
         log(config, `[${name}] ${task.label} → agent ${task.afAgentId}`);
@@ -201,7 +412,23 @@ export function createGatewayHandler(
         log(config, `[${name}] ${result.text.length} chars, thread ${result.threadId}`);
 
         if (result.text) {
-          await connector.postResult(task, result.text);
+          try {
+            await connector.postResult(task, result.text);
+          } catch (err) {
+            const msg = err instanceof Error ? err.message : String(err);
+            log(config, `[${name}] Result delivery failed: ${msg}`);
+            const safeDeliveryError = msg.includes("Refusing callback") || msg.includes("callback_url");
+            return json({
+              error: safeDeliveryError
+                ? msg
+                : "Gateway completed the run but could not deliver its result.",
+              status: "indeterminate",
+              channel: name,
+              task: task.label,
+              af_agent_id: task.afAgentId,
+              thread_id: result.threadId,
+            }, 502);
+          }
         }
 
         return json({
@@ -216,11 +443,13 @@ export function createGatewayHandler(
       } catch (err) {
         const msg = err instanceof Error ? err.message : String(err);
         log(config, `[${name}] Error: ${msg}`);
-        // Distinguish client errors from runtime errors
-        const isValidation = msg.includes("Required") || msg.includes("Missing") || msg.includes("missing");
-        const isNotFound = msg.includes("404") || msg.includes("not found") || msg.includes("Not Found");
-        const status = isValidation ? 400 : isNotFound ? 404 : 502;
-        return json({ error: msg }, status);
+        if (err instanceof Error && (err as NodeJS.ErrnoException).code === "BODY_TOO_LARGE") {
+          return json({ error: "Request body too large" }, 413);
+        }
+        if (err instanceof GatewayHttpError) {
+          return json({ error: msg, ...err.details }, err.status);
+        }
+        return json({ error: "Gateway request failed." }, 502);
       }
     }
 
@@ -228,24 +457,75 @@ export function createGatewayHandler(
   };
 }
 
-async function readBody(req: IncomingMessage): Promise<string> {
+async function readBody(req: IncomingMessage, limit: number): Promise<string> {
   const chunks: Buffer[] = [];
+  let total = 0;
   for await (const chunk of req) {
-    chunks.push(typeof chunk === "string" ? Buffer.from(chunk) : chunk);
+    const buffer = typeof chunk === "string" ? Buffer.from(chunk) : chunk;
+    total += buffer.byteLength;
+    if (total > limit) {
+      throw Object.assign(new Error("Request body too large"), { code: "BODY_TOO_LARGE" });
+    }
+    chunks.push(buffer);
   }
   return Buffer.concat(chunks).toString("utf-8");
+}
+
+/**
+ * Read a web `Request` body with a hard byte cap. Unlike `req.text()`, this
+ * stops a serverless handler from buffering an oversized body that omitted
+ * `Content-Length` before the size check runs.
+ */
+async function readLimitedText(req: Request, limit: number): Promise<string> {
+  if (!req.body) return "";
+  const reader = req.body.getReader();
+  const chunks: Uint8Array[] = [];
+  let total = 0;
+  let overLimit = false;
+  try {
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      total += value.byteLength;
+      if (total > limit) {
+        overLimit = true;
+        await reader.cancel().catch(() => {});
+        break;
+      }
+      chunks.push(value);
+    }
+  } finally {
+    reader.releaseLock();
+  }
+  if (overLimit) throw Object.assign(new Error("Request body too large"), { code: "BODY_TOO_LARGE" });
+  return Buffer.concat(chunks.map((chunk) => Buffer.from(chunk))).toString("utf-8");
 }
 
 export function startGateway(
   config: GatewayConfig,
   connectors: ChannelConnector[],
-): void {
-  const handler = createGatewayHandler(config, connectors);
+): ReturnType<typeof createServer> {
+  const listenHost = config.listenHost ?? "127.0.0.1";
+  const allUseProviderAuth = connectors.length > 0 &&
+    connectors.every((connector) => !gatewaySecretRequired(connector));
+  if (!isLoopbackHost(listenHost) && !config.webhookSecret && !allUseProviderAuth) {
+    throw new Error(
+      `Refusing to bind the gateway to ${listenHost} without a shared secret. ` +
+      "Pass --gateway-secret (or AF_GATEWAY_SECRET), or enable only connectors " +
+      "that verify a provider signature.",
+    );
+  }
+
+  const handler = createGatewayHandler(config, connectors, {
+    allowUnauthenticatedLoopback: isLoopbackHost(listenHost),
+  });
 
   const server = createServer(async (req: IncomingMessage, res: ServerResponse) => {
     try {
-      const body = req.method === "POST" ? await readBody(req) : "";
-      const url = `http://localhost:${config.port}${req.url ?? "/"}`;
+      const body = req.method === "POST" ? await readBody(req, bodyLimit(config)) : "";
+      // Only the path is consumed downstream, so the internal origin is
+      // irrelevant. Avoid config.port here because `listen(0)` picks its own.
+      const url = `http://localhost${req.url ?? "/"}`;
       const headers = new Headers();
       for (const [k, v] of Object.entries(req.headers)) {
         if (v) headers.set(k, Array.isArray(v) ? v[0] : v);
@@ -269,6 +549,12 @@ export function startGateway(
       log(config, "Request failed:", error instanceof Error ? error.message : String(error));
       if (req.aborted || res.destroyed) return;
       if (res.headersSent) { res.destroy(); return; }
+      const tooLarge = error instanceof Error && (error as NodeJS.ErrnoException).code === "BODY_TOO_LARGE";
+      if (tooLarge) {
+        res.writeHead(413, { "Content-Type": "application/json", Connection: "close" });
+        res.end(JSON.stringify({ error: "Request body too large" }));
+        return;
+      }
       res.writeHead(500, { "Content-Type": "application/json" });
       res.end(JSON.stringify({ error: "Gateway request failed." }));
     }
@@ -283,10 +569,12 @@ export function startGateway(
     throw err;
   });
 
-  server.listen(config.port, () => {
-    console.log(`AgenticFlow Gateway on http://localhost:${config.port}`);
+  server.listen(config.port, listenHost, () => {
+    const displayHost = isLoopbackHost(listenHost) ? "localhost" : listenHost;
+    console.log(`AgenticFlow Gateway on http://${displayHost}:${config.port}`);
     console.log(`  Runtime: ${config.afBaseUrl}`);
     connectors.forEach((c) => console.log(`  ${c.name}: POST /webhook/${c.name}`));
     console.log(`  Health: GET /health`);
   });
+  return server;
 }

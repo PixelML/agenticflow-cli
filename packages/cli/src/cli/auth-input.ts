@@ -1,4 +1,4 @@
-import { closeSync, fchmodSync, mkdirSync, openSync, writeFileSync } from "node:fs";
+import { closeSync, constants, fchmodSync, mkdirSync, openSync, writeFileSync } from "node:fs";
 import { dirname } from "node:path";
 import { createInterface } from "node:readline";
 import { StringDecoder } from "node:string_decoder";
@@ -6,7 +6,12 @@ import { StringDecoder } from "node:string_decoder";
 /** Never write credential bytes before the file has private permissions. */
 export function writePrivateAuthFile(path: string, config: Record<string, unknown>): void {
   mkdirSync(dirname(path), { recursive: true, mode: 0o700 });
-  const fd = openSync(path, "w", 0o600);
+  // Refuse to follow a symlink planted at the credential path. O_NOFOLLOW is
+  // unavailable on some platforms (notably Windows), where callers already
+  // need elevated rights to create the link.
+  const flags = constants.O_WRONLY | constants.O_CREAT | constants.O_TRUNC |
+    (constants.O_NOFOLLOW ?? 0);
+  const fd = openSync(path, flags, 0o600);
   try {
     fchmodSync(fd, 0o600);
     writeFileSync(fd, JSON.stringify(config, null, 2) + "\n", "utf8");

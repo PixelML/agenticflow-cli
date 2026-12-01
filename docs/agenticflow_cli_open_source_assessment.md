@@ -1,5 +1,7 @@
 # AgenticFlow CLI Open Source Assessment
 
+> **Historical record.** This assessment covers the earlier Python CLI (`src/agenticflow_cli`, `scripts/agenticflow_cli.py`). The repository now ships a Node CLI under `packages/cli`; treat the findings below as background rather than current instructions.
+
 Date: 2026-02-19  
 Scope: `src/agenticflow_cli`, `scripts/agenticflow_cli.py`, CLI docs/release workflow
 
