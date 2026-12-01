@@ -92,7 +92,7 @@ jobs:
         run: |
           echo "## CLI v$VERSION staged — approval required" >> "$GITHUB_STEP_SUMMARY"
           echo "- @pixelml/agenticflow-cli@$VERSION is awaiting review; it is not published yet." >> "$GITHUB_STEP_SUMMARY"
-          echo "- Review it in npmjs.com → Staged Packages and approve with 2FA." >> "$GITHUB_STEP_SUMMARY"
+          echo "- Inspect with `npx -y npm@11.15.0 stage list`, then approve the stage ID with 2FA." >> "$GITHUB_STEP_SUMMARY"
           echo "- After approval, verify the npm version and create the GitHub Release for ${RELEASE_TAG}." >> "$GITHUB_STEP_SUMMARY"
 
   release-sdk:
@@ -157,5 +157,5 @@ jobs:
         run: |
           echo "## SDK v$VERSION staged — approval required" >> "$GITHUB_STEP_SUMMARY"
           echo "- @pixelml/agenticflow-sdk@$VERSION is awaiting review; it is not published yet." >> "$GITHUB_STEP_SUMMARY"
-          echo "- Review it in npmjs.com → Staged Packages and approve with 2FA." >> "$GITHUB_STEP_SUMMARY"
+          echo "- Inspect with `npx -y npm@11.15.0 stage list`, then approve the stage ID with 2FA." >> "$GITHUB_STEP_SUMMARY"
           echo "- After approval, verify the npm version and create the GitHub Release for ${RELEASE_TAG}." >> "$GITHUB_STEP_SUMMARY"

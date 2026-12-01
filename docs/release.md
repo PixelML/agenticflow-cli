@@ -17,8 +17,9 @@ bash scripts/release_readiness.sh
 ```
 
 The gate performs `npm ci`, lint, TypeScript builds, both Vitest suites, a
-production dependency audit, built CLI help and offline dry-run checks. Use
-`--skip-install` when dependencies were already reinstalled from the lockfile.
+production dependency audit, built CLI help and dry-run checks, and a clean
+consumer install from the packed SDK and CLI tarballs. Use `--skip-install`
+when dependencies were already reinstalled from the lockfile.
 
 An authenticated public-API check is optional:
 
@@ -53,8 +54,15 @@ then update the CLI's exact SDK dependency and stage the CLI.
 3. `.github/workflows/release-node.yaml` checks out the tag, installs from the
    lockfile, builds and tests the selected workspace, sets the package version,
    and stages the package with npm 11.15.0.
-4. Review the staged package in npmjs.com → **Staged Packages** and approve it
-   with 2FA. A green workflow means the package is staged, not published.
+4. Inspect and approve the staged package with npm's 2FA challenge. A green
+   workflow means the package is staged, not published. If the npmjs.com
+   **Staged Packages** view is unavailable for the account, use the CLI:
+
+   ```bash
+   npx -y npm@11.15.0 stage list
+   npx -y npm@11.15.0 stage view <stage-id>
+   npx -y npm@11.15.0 stage approve <stage-id>
+   ```
 5. Verify the exact npm version:
 
    ```bash
