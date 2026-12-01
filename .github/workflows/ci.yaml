@@ -20,3 +20,4 @@ jobs:
           cache: npm
       - run: npm ci
       - run: npm run check
+      - run: bash scripts/check_packaged_cli.sh

@@ -26,6 +26,7 @@ This branch integrates the Gateway onboarding work from PR #8 with current main 
 - Workforce SSE output handles framing, multiline data, EOF and error events.
 - Corrected cooked JavaScript regexes in phishing/review blueprints; tests compile every bundled JavaScript node and execute representative fixtures.
 - Node 18 runtime compatibility: use `node:crypto` UUIDs and Commander 13, whose declared engine supports Node 18. Development checks use supported modern Node versions.
+- Published package compatibility: CLI 1.12.0 resolved SDK 1.7.0, whose tarball omitted the `withMessageIds` export used during CLI startup. A clean consumer install therefore crashed for every command, including `--version` and `doctor`. CLI 1.12.1 pairs with corrected SDK 1.7.1; release checks now pack both workspaces, install only those tarballs in an isolated consumer, assert the SDK export, and require `af doctor` to exit zero.
 
 ## Verification method
 
@@ -33,7 +34,7 @@ Each confirmed behavior change has regression tests observed failing before its 
 
 Fresh isolated profiles against the public API verified both fake-key and no-key variants of `bootstrap --compact --strict --json`, `doctor --strict --json`, and `pixelml status --json`: all exit 1; bootstrap reports `authenticated:false` and `data_fresh:false`; PixelML reports auth failure instead of missing connection.
 
-Packed SDK and CLI tarballs installed into a clean consumer with Node 18 and `--engine-strict --omit=dev`. Version and agent/workforce dry-run commands passed.
+Packed SDK and CLI tarballs are installed into a clean consumer with `--engine-strict --omit=dev`. The smoke test asserts the SDK compatibility export, checks the CLI version, and runs `doctor` with a fresh HOME and CLI state directory. It is required by CI and both release jobs so a mismatched package pair cannot be staged silently.
 
 Run `npm run check` for lint, TypeScript build and both full Vitest suites. CI runs this on Node 20/22/24. Existing skipped/TODO cases remain explicit; this audit does not claim exhaustive proof that no other defect exists.
 

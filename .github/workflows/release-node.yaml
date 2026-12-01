@@ -66,6 +66,9 @@ jobs:
       - name: Run tests
         run: npm test --workspace=packages/cli
 
+      - name: Test clean packaged CLI
+        run: bash scripts/check_packaged_cli.sh
+
       - name: Verify package README
         run: test -s packages/cli/README.md
 
@@ -130,6 +133,9 @@ jobs:
 
       - name: Run tests
         run: npm test --workspace=packages/sdk
+
+      - name: Test clean packaged CLI
+        run: bash scripts/check_packaged_cli.sh
 
       - name: Set package version
         working-directory: packages/sdk

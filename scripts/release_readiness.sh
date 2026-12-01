@@ -17,7 +17,7 @@ Runs the release gates for this npm monorepo:
   1) clean dependency install (unless --skip-install)
   2) lint, TypeScript build and test suites (or lint + build with --skip-tests)
   3) production dependency audit
-  4) built CLI help and offline dry-run smoke checks
+  4) built CLI and clean packed-package smoke checks
   5) optional authenticated doctor check (--live-gate)
 
 An env file is parsed as data by scripts/run_with_dotenv.mjs. It is never
@@ -97,6 +97,9 @@ echo "[gate] built CLI smoke"
 node "$CLI_BIN" --help >/dev/null
 node "$CLI_BIN" --json call --method GET --path /v1/health --dry-run >/dev/null
 node "$CLI_BIN" --json workflow init --blueprint llm-hello --dry-run >/dev/null
+
+echo "[gate] clean packed-package smoke"
+bash "$ROOT_DIR/scripts/check_packaged_cli.sh"
 
 if [[ "$LIVE_GATE" -eq 1 ]]; then
   echo "[gate] authenticated doctor check"
