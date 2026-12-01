@@ -45,8 +45,8 @@ then update the CLI's exact SDK dependency and stage the CLI.
 2. Create and push the matching tag:
 
    ```bash
-   git tag sdk-v1.7.0
-   git push origin sdk-v1.7.0
+   git tag sdk-v1.7.1
+   git push origin sdk-v1.7.1
    ```
 
    Use `cli-vX.Y.Z` for the CLI.
@@ -58,14 +58,14 @@ then update the CLI's exact SDK dependency and stage the CLI.
 5. Verify the exact npm version:
 
    ```bash
-   npm view @pixelml/agenticflow-sdk@1.7.0 version
-   npm view @pixelml/agenticflow-cli@1.12.0 version
+   npm view @pixelml/agenticflow-sdk@1.7.1 version
+   npm view @pixelml/agenticflow-cli@1.12.1 version
    ```
 
 6. Create the GitHub Release only after npm shows the approved version:
 
    ```bash
-   gh release create sdk-v1.7.0 --repo PixelML/agenticflow-cli --verify-tag --generate-notes
+   gh release create sdk-v1.7.1 --repo PixelML/agenticflow-cli --verify-tag --generate-notes
    ```
 
 Substitute the CLI package and tag for CLI releases.

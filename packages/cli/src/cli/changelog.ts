@@ -14,6 +14,17 @@ export interface ChangelogEntry {
 
 export const CHANGELOG: ChangelogEntry[] = [
   {
+    version: "1.12.1",
+    date: "2026-12-01",
+    highlights: [
+      "FIX the CLI release dependency so npm installs the corrected SDK security and authentication changes",
+      "FIX the published SDK runtime by releasing the current source as 1.7.1 after 1.7.0 was occupied by an older staged artifact",
+    ],
+    for_ai: [
+      "Install @pixelml/agenticflow-cli@1.12.1 or newer; it resolves the corrected @pixelml/agenticflow-sdk@1.7.1",
+    ],
+  },
+  {
     version: "1.12.0",
     date: "2026-11-17",
     highlights: [
