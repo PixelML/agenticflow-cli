@@ -12,10 +12,9 @@
  * pulls from a previously-executed node's output. The engine infers execution
  * order from these references.
  *
- * The `llm` node type requires an LLM-provider `connection` (typically a
- * Straico / OpenAI / Anthropic / etc. category connection in the workspace).
- * `findWorkspaceLLMConnection()` auto-discovers one and returns a warning if
- * none exists.
+ * Native `agenticflow/...` LLM models run without a provider connection.
+ * External or unresolved LLM models require a workspace provider connection,
+ * unless the blueprint explicitly selects its connection behavior.
  */
 
 import type { CompanyBlueprint, WorkflowNodeSpec } from "./company-blueprints.js";
@@ -124,7 +123,7 @@ function normalizeConnectionCategory(category: unknown): string | null | undefin
 function normalizeNodeInput(
   nodeType: string,
   inputConfig: Record<string, unknown>,
-  resolveConnection: (nodeType: string, explicit: unknown, category: unknown) => string | null,
+  resolveConnection: (nodeType: string, explicit: unknown, category: unknown, inputConfig: Record<string, unknown>) => string | null,
 ): Record<string, unknown> {
   if (!isAiSwitchNodeType(nodeType)) return inputConfig;
   const normalized = { ...inputConfig };
@@ -139,7 +138,7 @@ function normalizeNodeInput(
 
 function serializeInlineWorkflow(
   value: unknown,
-  resolveConnection: (nodeType: string, explicit: unknown, category: unknown) => string | null,
+  resolveConnection: (nodeType: string, explicit: unknown, category: unknown, inputConfig: Record<string, unknown>) => string | null,
 ): unknown {
   if (!value || typeof value !== "object") return value;
   const workflow = value as Record<string, unknown>;
@@ -162,7 +161,7 @@ function serializeInlineWorkflow(
       node_type_name: nodeType,
       input_config: serializedInput,
       output_mapping: (node.output_mapping ?? node.outputMapping ?? null) as Record<string, unknown> | null,
-      connection: resolveConnection(nodeType, node.connection, node.connectionCategory),
+      connection: resolveConnection(nodeType, node.connection, node.connectionCategory, inputConfig),
       cost: (node.cost ?? null) as number | null,
       metadata: (node.metadata ?? null) as Record<string, unknown> | null,
     };
@@ -172,7 +171,7 @@ function serializeInlineWorkflow(
 
 function serializeInlineWorkflowBranch(
   value: unknown,
-  resolveConnection: (nodeType: string, explicit: unknown, category: unknown) => string | null,
+  resolveConnection: (nodeType: string, explicit: unknown, category: unknown, inputConfig: Record<string, unknown>) => string | null,
 ): unknown {
   if (!value || typeof value !== "object") return value;
   const branch = value as Record<string, unknown>;
@@ -213,7 +212,7 @@ export function workflowBlueprintToPayload(
   const warnings: string[] = [];
   const missingConnections: string[] = [];
   const missingConnectionSet = new Set<string>();
-  const resolveConnection = (nodeType: string, explicit: unknown, explicitCategory: unknown): string | null => {
+  const resolveConnection = (nodeType: string, explicit: unknown, explicitCategory: unknown, inputConfig: Record<string, unknown>): string | null => {
     if (explicit === null) return null;
     if (typeof explicit === "string" && explicit.length > 0) {
       if (nodeType === 'pml_run_tool') return explicit;
@@ -222,6 +221,8 @@ export function workflowBlueprintToPayload(
     // A blueprint can explicitly disable auto-discovery for a node.
     if (explicitCategory === "none" || explicitCategory === null) return null;
     if (CONNECTIONLESS_NODE_TYPES.has(nodeType)) return null;
+    if (nodeType === "llm" && explicitCategory === undefined &&
+        typeof inputConfig.model === "string" && /^agenticflow\/[a-z0-9][a-z0-9._-]*$/i.test(inputConfig.model)) return null;
     const category = normalizeConnectionCategory(explicitCategory) ?? DEFAULT_CONNECTION_CATEGORIES[nodeType];
     if (category == null) {
       if (nodeType !== "llm") return null;
@@ -249,7 +250,7 @@ export function workflowBlueprintToPayload(
       node_type_name: spec.nodeType,
       input_config: inputConfig,
       output_mapping: spec.outputMapping ?? null,
-      connection: resolveConnection(spec.nodeType, spec.connection, spec.connectionCategory),
+      connection: resolveConnection(spec.nodeType, spec.connection, spec.connectionCategory, rawInput),
       cost: null,
       metadata: null,
     };
@@ -259,7 +260,9 @@ export function workflowBlueprintToPayload(
   if (missingConnections.length > 0) {
     warnings.push(
       `This workflow needs a connection: ${missingConnections.join(", ")}. ` +
-        `Create one in the UI (Connections → New) or via \`af connections create\`, then re-run init.`,
+        (missingConnections.includes("pixelml")
+          ? `For pixelml: get an API key at https://platform.pixelml.com, add a PixelML connection in AgenticFlow (Connections → PixelML), check with \`af pixelml status --json\`, then re-run init.`
+          : `Create one in the UI (Connections → New) or via \`af connections create\`, then re-run init.`),
     );
   }
 

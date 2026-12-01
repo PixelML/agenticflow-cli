@@ -13,6 +13,8 @@
  */
 
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
+import { randomUUID } from "node:crypto";
+import { parseStreamLine } from "@pixelml/agenticflow-sdk";
 import type { ChannelConnector, InboundTask } from "./connector.js";
 
 export interface GatewayConfig {
@@ -40,14 +42,15 @@ function authHeaders(config: GatewayConfig): Record<string, string> {
 async function callRuntime(
   config: GatewayConfig,
   task: InboundTask,
-): Promise<{ text: string; threadId: string }> {
+): Promise<{ text: string; threadId: string; pending?: boolean; messageId?: string }> {
   const baseUrl = config.afBaseUrl.replace(/\/+$/, "");
   const streamUrl = task.afStreamUrl ?? `${baseUrl}/v1/agents/${task.afAgentId}/stream`;
 
   const uuidRe = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
   const requestThreadId = task.threadId && uuidRe.test(task.threadId)
     ? task.threadId
-    : crypto.randomUUID();
+    : randomUUID();
+  const messageId = randomUUID();
 
   // 1. POST to stream endpoint
   log(config, `Streaming to ${streamUrl} (thread: ${requestThreadId})`);
@@ -57,7 +60,7 @@ async function callRuntime(
     headers: authHeaders(config),
     body: JSON.stringify({
       id: requestThreadId,
-      messages: [{ role: "user", content: task.message }],
+      messages: [{ id: messageId, role: "user", content: task.message }],
     }),
   });
 
@@ -70,50 +73,66 @@ async function callRuntime(
   const raw = await resp.text();
   let threadId = requestThreadId;
   const textParts: string[] = [];
+  let finishReason: string | undefined;
+  const pendingGatewayCalls = new Set<string>();
 
   for (const line of raw.split("\n")) {
-    // Thread info: 2:[{"type":"thread_info","data":{"thread_id":"..."}}]
-    if (line.startsWith("2:")) {
-      try {
-        const arr = JSON.parse(line.slice(2)) as Array<{ type: string; data: Record<string, unknown> }>;
-        const info = arr.find((e) => e.type === "thread_info");
-        if (info?.data?.thread_id) {
-          threadId = info.data.thread_id as string;
+    const part = parseStreamLine(line);
+    if (!part) continue;
+    if (part.type === "error") {
+      throw new Error(`Runtime stream failed: ${typeof part.value === "string" ? part.value : JSON.stringify(part.value)}`);
+    }
+    if (part.type === "finish" && part.value && typeof part.value === "object" && "finishReason" in part.value) {
+      finishReason = String(part.value.finishReason);
+    }
+    if (part.type === "data" && Array.isArray(part.value)) {
+      const info = part.value.find(item => item?.type === "thread_info");
+      if (typeof info?.data?.thread_id === "string") threadId = info.data.thread_id;
+    }
+    if ((part.type === "toolCall" || part.type === "toolResult") && part.value && typeof part.value === "object") {
+      const tool = part.value as Record<string, unknown>;
+      if (part.type === "toolCall" && typeof tool.toolName === "string" && tool.toolName.startsWith("pixelml_") && typeof tool.toolCallId === "string") {
+        pendingGatewayCalls.add(tool.toolCallId);
+      } else if (part.type === "toolResult") {
+        const result = tool.result;
+        const status = result && typeof result === "object" ? (result as Record<string, unknown>).status : undefined;
+        if (!["pending", "queued", "running", "processing", "in_progress"].includes(String(status))) {
+          pendingGatewayCalls.delete(String(tool.toolCallId));
         }
-      } catch { /* skip */ }
+      }
     }
-    // Text tokens: 0:text
-    if (line.startsWith("0:")) {
-      try {
-        const text = JSON.parse(line.slice(2));
-        if (typeof text === "string") textParts.push(text);
-      } catch { /* skip */ }
-    }
+    if (part.type === "textDelta" && typeof part.value === "string") textParts.push(part.value);
   }
+
+  if (finishReason === "error" || finishReason === "length") {
+    throw new Error(`Runtime stream did not complete successfully (${finishReason}).`);
+  }
+  if (pendingGatewayCalls.size > 0) return { text: "", threadId, pending: true, messageId };
 
   // 3. If we got text from the stream, use it directly (faster)
   if (textParts.length > 0) {
+    if (finishReason !== "stop") throw new Error("Runtime stream ended without a successful completion event.");
     return { text: textParts.join(""), threadId };
   }
 
   // 4. Fallback: fetch messages from thread API (works even if stream parsing fails)
   log(config, `Fetching messages from thread ${threadId}`);
-  try {
-    const msgResp = await fetch(`${baseUrl}/v1/agent-threads/${threadId}/messages`, {
-      headers: authHeaders(config),
-    });
-    if (msgResp.ok) {
-      const history = (await msgResp.json()) as {
-        messages: Array<{ role: string; content: string }>;
-      };
-      const assistantMsgs = history.messages.filter((m) => m.role === "assistant");
-      if (assistantMsgs.length > 0) {
-        return { text: assistantMsgs[assistantMsgs.length - 1].content, threadId };
-      }
+  const msgResp = await fetch(`${baseUrl}/v1/agent-threads/${encodeURIComponent(threadId)}/messages`, {
+    headers: authHeaders(config),
+  });
+  if (!msgResp.ok) throw new Error(`Runtime message history failed with HTTP ${msgResp.status}.`);
+  const history = (await msgResp.json()) as { messages?: Array<{ id?: string; role: string; content: string }> };
+  const messages = Array.isArray(history?.messages) ? history.messages : [];
+  const current = messages.findIndex(message => message.id === messageId && message.role === "user");
+  if (current >= 0) {
+    let answer: string | undefined;
+    for (const message of messages.slice(current + 1)) {
+      if (message.role === "user") break;
+      if (message.role === "assistant" && typeof message.content === "string") answer = message.content;
     }
-  } catch { /* thread fetch failed — return empty */ }
-
-  return { text: "", threadId };
+    if (answer !== undefined) return { text: answer, threadId };
+  }
+  throw new Error("Runtime returned no completed answer for this message.");
 }
 
 /**
@@ -173,6 +192,12 @@ export function createGatewayHandler(
 
         const result = await callRuntime(config, task);
 
+        // A stopped model stream can still have a paid tool job in progress.
+        // Acknowledge the webhook without posting provisional text or resending.
+        if (result.pending) {
+          return json({ status: "pending", channel: name, task: task.label, af_agent_id: task.afAgentId, thread_id: result.threadId, message_id: result.messageId }, 202);
+        }
+
         log(config, `[${name}] ${result.text.length} chars, thread ${result.threadId}`);
 
         if (result.text) {
@@ -218,22 +243,35 @@ export function startGateway(
   const handler = createGatewayHandler(config, connectors);
 
   const server = createServer(async (req: IncomingMessage, res: ServerResponse) => {
-    const body = req.method === "POST" ? await readBody(req) : "";
-    const url = `http://localhost:${config.port}${req.url ?? "/"}`;
-    const headers = new Headers();
-    for (const [k, v] of Object.entries(req.headers)) {
-      if (v) headers.set(k, Array.isArray(v) ? v[0] : v);
+    try {
+      const body = req.method === "POST" ? await readBody(req) : "";
+      const url = `http://localhost:${config.port}${req.url ?? "/"}`;
+      const headers = new Headers();
+      for (const [k, v] of Object.entries(req.headers)) {
+        if (v) headers.set(k, Array.isArray(v) ? v[0] : v);
+      }
+
+      const webReq = new Request(url, {
+        method: req.method ?? "GET",
+        headers,
+        body: req.method === "POST" ? body : undefined,
+      });
+
+      const webResp = await handler(webReq);
+      const responseBody = await webResp.text();
+      if (res.destroyed) return;
+      res.writeHead(webResp.status, { "Content-Type": "application/json" });
+      res.end(responseBody);
+    } catch (error) {
+      // Node does not await async request listeners. An aborted upload must
+      // terminate only its request, not become an unhandled rejection that
+      // shuts down the gateway serving all other clients.
+      log(config, "Request failed:", error instanceof Error ? error.message : String(error));
+      if (req.aborted || res.destroyed) return;
+      if (res.headersSent) { res.destroy(); return; }
+      res.writeHead(500, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({ error: "Gateway request failed." }));
     }
-
-    const webReq = new Request(url, {
-      method: req.method ?? "GET",
-      headers,
-      body: req.method === "POST" ? body : undefined,
-    });
-
-    const webResp = await handler(webReq);
-    res.writeHead(webResp.status, { "Content-Type": "application/json" });
-    res.end(await webResp.text());
   });
 
   server.on("error", (err: NodeJS.ErrnoException) => {

@@ -57,6 +57,10 @@ The Jev blueprints require a `pixelml` connection and produce review artifacts o
 
 ## Authentication
 
+`login` stores credentials; `whoami` reports the selected local configuration. Neither verifies a key. Run `af doctor --strict --json` for a protected API check and `af bootstrap --compact --strict --json` for a verified workspace snapshot. A failed resource read sets `data_fresh:false` and appears in `data_errors`; an empty list alone is not evidence of an empty project.
+
+Use `--base-url <url>` or `AGENTICFLOW_BASE_URL` with separate credentials and `AGENTICFLOW_CLI_DIR` for a confirmed DEV environment.
+
 | Method | Usage | Best For |
 |---|---|---|
 | Interactive login | `af login` | First-time setup |
@@ -281,3 +285,11 @@ const stream = await client.workforces.run(wf.id, { trigger_data: { message: "..
 - [CLI Documentation](https://docs.agenticflow.ai/developers/cli)
 - [npm: CLI](https://www.npmjs.com/package/@pixelml/agenticflow-cli) | [npm: SDK](https://www.npmjs.com/package/@pixelml/agenticflow-sdk)
 - [GitHub](https://github.com/PixelML/agenticflow-cli)
+
+## Development checks
+
+Use Node 24 (`nvm use`) for development, then `npm ci` and `npm run check`.
+The check runs ESLint, both TypeScript builds, and all CLI/SDK tests. CI also
+checks Node 20 and 22. Published CLI/SDK runtime support remains Node 18+.
+See [QA #211 verification](docs/qa211-verification.md) for reproduced failures,
+fixes, and the remaining backend/DEV/release checks.

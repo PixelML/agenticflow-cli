@@ -63,6 +63,10 @@ af workforce init --blueprint parallel-research --json     # rung 6 (workforce D
 
 ## Authentication
 
+`login` stores credentials; `whoami` reports the selected local configuration. Neither verifies a key. Run `af doctor --strict --json` for a protected API check and `af bootstrap --compact --strict --json` for a verified workspace snapshot. A failed resource read sets `data_fresh:false` and appears in `data_errors`; an empty list alone is not evidence of an empty project.
+
+Use `--base-url <url>` or `AGENTICFLOW_BASE_URL` with separate credentials and `AGENTICFLOW_CLI_DIR` for a confirmed DEV environment.
+
 ```bash
 af login                                 # Interactive (saves to ~/.agenticflow/auth.json)
 export AGENTICFLOW_API_KEY=<key>         # Environment variable

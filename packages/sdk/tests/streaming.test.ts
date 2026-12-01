@@ -241,3 +241,19 @@ describe("AgentStream", () => {
     expect(errors[0]).toEqual({ error: "rate limit exceeded" });
   });
 });
+
+describe("AgentStream resource cleanup", () => {
+  it("cancels the underlying body when iteration stops early", async () => {
+    let cancelled = false;
+    const response = new Response(new ReadableStream({
+      start(controller) { controller.enqueue(new TextEncoder().encode('0:"First"\n')); },
+      cancel() { cancelled = true; },
+    }));
+    const stream = new AgentStream(response);
+    for await (const part of stream) {
+      expect(part).toEqual({ type: "textDelta", value: "First" });
+      break;
+    }
+    expect(cancelled).toBe(true);
+  });
+});

@@ -7,11 +7,16 @@
   "scripts": {
     "build": "npm run build -w packages/sdk && npm run build -w packages/cli",
     "test": "npm run test --workspaces",
-    "clean": "npm run clean --workspaces"
+    "clean": "npm run clean --workspaces",
+    "lint": "eslint . --max-warnings 0",
+    "check": "npm run lint && npm run build && npm test"
   },
   "devDependencies": {
+    "@eslint/js": "^10.0.1",
     "@types/node": "^25.0.0",
+    "@typescript-eslint/parser": "^8.74.0",
     "dotenv": "^17.3.1",
+    "eslint": "^10.16.0",
     "tsx": "^4.21.0",
     "typescript": "^6.0.0",
     "vitest": "^4.0.18"

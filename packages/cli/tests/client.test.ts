@@ -129,3 +129,11 @@ describe("CLI Client", () => {
     });
   });
 });
+
+describe('case-insensitive request header overrides', () => {
+  it.each(['Authorization', 'authorization', 'AUTHORIZATION'])('preserves an explicit %s without appending configured credentials', header => {
+    const request = buildRequestSpec(makeOperation(), 'https://api.example.test', {}, {}, { [header]: 'Bearer override' }, 'configured-key');
+    expect(new Headers(request.headers).get('authorization')).toBe('Bearer override');
+    expect(Object.keys(request.headers).filter(key => key.toLowerCase() === 'authorization')).toHaveLength(1);
+  });
+});

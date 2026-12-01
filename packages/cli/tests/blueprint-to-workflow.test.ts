@@ -120,6 +120,44 @@ describe("workflowBlueprintToPayload", () => {
     expect(result.warnings[0]).toContain("connection");
   });
 
+  it("deploys native LLM models without a provider connection", () => {
+    const blueprint = makeBlueprint({ workflowNodes: [{ name: "answer", nodeType: "llm", inputConfig: { model: "agenticflow/gpt-5-nano" } }] });
+    const result = workflowBlueprintToPayload(blueprint, { projectId: "p", llmConnectionId: "unrelated-provider" });
+    expect(result.missing_connections).toEqual([]);
+    expect(result.warnings).toEqual([]);
+    expect(result.payload.nodes[0].connection).toBeNull();
+    expect(result.payload.nodes[0].input_config.model).toBe("agenticflow/gpt-5-nano");
+  });
+
+  it.each(["openai/gpt-5-nano", "{{model}}", "agenticflow/", undefined])("still requires a provider for non-native or unresolved model %s", (model) => {
+    const blueprint = makeBlueprint({ workflowNodes: [{ name: "answer", nodeType: "llm", inputConfig: { model } }] });
+    const result = workflowBlueprintToPayload(blueprint, { projectId: "p" });
+    expect(result.missing_connections).toEqual(["llm-provider (straico/openai/anthropic/etc.)"]);
+  });
+
+  it("preserves explicit connection choices for native models", () => {
+    const blueprint = makeBlueprint({ workflowNodes: [
+      { name: "explicit", nodeType: "llm", connection: "chosen-provider", inputConfig: { model: "agenticflow/gpt-5-nano" } },
+      { name: "category", nodeType: "llm", connectionCategory: "openai", inputConfig: { model: "agenticflow/gpt-5-nano" } },
+    ] });
+    const result = workflowBlueprintToPayload(blueprint, { projectId: "p", connectionsByCategory: { openai: "category-provider" } });
+    expect(result.payload.nodes.map(node => node.connection)).toEqual(["{{__app_connections__['chosen-provider']}}", "{{__app_connections__['category-provider']}}"]);
+    expect(result.missing_connections).toEqual([]);
+  });
+
+  it("resolves native models in nested switch branches without a connection", () => {
+    const blueprint = makeBlueprint({ workflowNodes: [{ name: "route", nodeType: "agenticflow_ai_switch", inputConfig: {
+      branches: [{ inline_workflow: { nodes: [{ name: "answer", node_type_name: "llm", input_config: { model: "agenticflow/gpt-5-nano" } }] } }],
+      fallback: { destination: { inline_workflow: { nodes: [{ name: "fallback", nodeType: "llm", inputConfig: { model: "agenticflow/qwen-3.5-flash" } }] } } },
+    } }] });
+    const result = workflowBlueprintToPayload(blueprint, { projectId: "p" });
+    expect(result.missing_connections).toEqual([]);
+    expect(result.payload.nodes[0].input_config).toMatchObject({
+      branches: [{ inline_workflow: { nodes: [{ connection: null }] } }],
+      fallback: { destination: { inline_workflow: { nodes: [{ connection: null }] } } },
+    });
+  });
+
   it("builds input schema from blueprint fields", () => {
     const blueprint = makeBlueprint();
     const result = workflowBlueprintToPayload(blueprint, {

@@ -18,6 +18,7 @@ import {
   AGENTICFLOW_API_KEY,
   PaperclipResource,
   APIError,
+  withMessageIds,
   type AgenticFlowClient,
 } from "@pixelml/agenticflow-sdk";
 import { startGateway, type GatewayConfig } from "./gateway/server.js";
@@ -30,7 +31,9 @@ import { CHANGELOG, getLatestChangelog } from "./changelog.js";
 import { stripNullFields, AGENT_UPDATE_STRIP_NULL_FIELDS } from "./utils/patch.js";
 import { inspectMcpToolsPattern } from "./utils/mcp-inspect.js";
 import { emitDeprecation } from "./utils/deprecation.js";
-import { validateModel } from "./utils/models.js";
+import { validateModel, DEFAULT_MODEL, KNOWN_MODELS } from "./utils/models.js";
+import { checkAuthentication, describeReadError, type ReadError } from "./auth-check.js";
+import { readAuthInput, writePrivateAuthFile } from "./auth-input.js";
 import {
   OperationRegistry,
   defaultSpecPath,
@@ -96,6 +99,8 @@ import {
   type SkillDefinition,
 } from "./skill.js";
 import { fetchPlatformSkills, fetchPlatformPacks, PlatformCatalogError } from "./platform-catalog.js";
+import { usesPixelMLGateway } from "./gateway-blueprints.js";
+import { listAllConnections, pickConnection, pixelmlConnectionHint, pixelmlConnectionsUrl, PIXELML_PLATFORM_URL, BUILT_IN_FALLBACK_BLUEPRINTS } from "./utils/connections.js";
 import {
   exportCompany,
   importCompany,
@@ -598,13 +603,26 @@ function resolveProjectId(explicit?: string): string | undefined {
   return loadActiveProfile()["project_id"] ?? undefined;
 }
 
+function resolveBaseUrl(options: { baseUrl?: string }): string {
+  return options.baseUrl ?? process.env["AGENTICFLOW_BASE_URL"] ?? DEFAULT_BASE_URL;
+}
+
+function tokenSource(options: { apiKey?: string }): string {
+  if (options.apiKey) return "flag";
+  if (process.env[AGENTICFLOW_API_KEY] || process.env[AUTH_ENV_API_KEY]) return "env";
+  return loadActiveProfile()["api_key"] ? "config" : "none";
+}
+
 /** Build an SDK client from global CLI options. */
 function buildClient(parentOpts: {
+  baseUrl?: string;
   apiKey?: string;
   workspaceId?: string;
   projectId?: string;
-}): AgenticFlowClient {
+}, timeout?: number): AgenticFlowClient {
   return createClient({
+    baseUrl: resolveBaseUrl(parentOpts),
+    timeout,
     apiKey: resolveToken(parentOpts),
     workspaceId: resolveWorkspaceId(parentOpts.workspaceId),
     projectId: resolveProjectId(parentOpts.projectId),
@@ -625,6 +643,80 @@ const STATUS_HINT_MAP: Record<number, string> = {
   429: "Rate limited. Back off and retry with exponential delay.",
 };
 
+/** Blueprint counts and pointers, for `bootstrap --compact`. */
+function summarizeBlueprints(): Record<string, unknown> {
+  const all = listBlueprints();
+  const byKind: Record<string, number> = {};
+  for (const b of all) byKind[blueprintKind(b)] = (byKind[blueprintKind(b)] ?? 0) + 1;
+  return {
+    total: all.length,
+    by_kind: byKind,
+    agents_and_workforces: all.filter((b) => blueprintKind(b) !== "workflow").map((b) => b.id),
+    pixelml_gateway: all.filter(usesPixelMLGateway).map((b) => b.id),
+    next: [
+      "af blueprints list --kind workflow --fields id,name,deploy_command --json",
+      "af blueprints list --gateway --json",
+      "af blueprints get <id> --json",
+    ],
+  };
+}
+
+const STOP_WORDS = new Set(["with", "from", "that", "this", "for", "find", "data", "tool", "tools", "best", "using", "search"]);
+
+/** Gateway blueprints whose name, description or use cases mention any of the words. */
+function suggestGatewayBlueprints(words: string[]): Array<{ id: string; name: string; deploy_command: string }> {
+  if (!words.length) return [];
+  return listBlueprints()
+    .filter(usesPixelMLGateway)
+    .filter((b) => {
+      const text = `${b.id} ${b.name} ${b.description} ${(b.useCases ?? []).join(" ")}`.toLowerCase();
+      return words.some((w) => text.includes(w));
+    })
+    .slice(0, 3)
+    .map((b) => ({ id: b.id, name: b.name, deploy_command: `af ${blueprintKind(b)} init --blueprint ${b.id} --json` }));
+}
+
+/** Small run view for agents: status, each step's status/error/output, run output. */
+function compactRun(runRow: Record<string, unknown>): Record<string, unknown> {
+  const state = (runRow["state"] as Record<string, unknown> | undefined) ?? {};
+  const steps = ((state["nodes_state"] as Array<Record<string, unknown>> | undefined) ?? []).map((node) => ({
+    name: node["node_name"],
+    status: node["status"],
+    started_at: node["started_at"] ?? null,
+    completed_at: node["completed_at"] ?? null,
+    error: node["error"] ?? null,
+    output: node["output"] ?? null,
+  }));
+  return {
+    schema: "agenticflow.workflow_run.compact.v1",
+    id: runRow["id"],
+    workflow_id: runRow["workflow_id"],
+    status: runRow["status"],
+    created_at: runRow["created_at"] ?? null,
+    updated_at: runRow["updated_at"] ?? null,
+    steps,
+    error: runRow["error"] ?? null,
+    output: runRow["output"] ?? null,
+  };
+}
+
+/** Status hint; for 429 it names the server's retry_after_seconds. */
+function hintForStatus(statusCode: number, payload: unknown): string | undefined {
+  if (statusCode === 429) {
+    const retry = (payload as { retry_after_seconds?: unknown; error_code?: unknown; detail?: { retry_after_seconds?: unknown; error_code?: unknown } } | null | undefined);
+    const seconds = Number(retry?.retry_after_seconds ?? retry?.detail?.retry_after_seconds);
+    const code = String(retry?.error_code ?? retry?.detail?.error_code ?? "");
+    const why = code === "WORKSPACE_CONCURRENT_JOB_LIMIT"
+      ? "The workspace's concurrent-run limit is full: runs still in progress (long Pixel ML AI Gateway jobs count too) hold every slot. Check a workflow's runs with `af workflow list-runs --workflow-id <id> --fields id,status --json`."
+      : "Rate limited (too many runs at once in this workspace).";
+    if (Number.isFinite(seconds) && seconds > 0) {
+      return `${why} Nothing was started. Wait ${seconds} s, then retry the same command once; do not loop.`;
+    }
+    return `${why} Nothing was started. Wait, then retry once.`;
+  }
+  return STATUS_HINT_MAP[statusCode];
+}
+
 /** Wrap an async SDK call with error handling. */
 async function run(fn: () => Promise<unknown>): Promise<void> {
   try {
@@ -642,8 +734,7 @@ async function run(fn: () => Promise<unknown>): Promise<void> {
       };
       if (err.requestId) details["request_id"] = err.requestId;
       if (err.payload !== null && err.payload !== undefined) details["payload"] = err.payload;
-      const hint = STATUS_HINT_MAP[err.statusCode];
-      fail("request_failed", message, hint, details);
+      fail("request_failed", message, hintForStatus(err.statusCode, err.payload), details);
     }
     fail("request_failed", message);
   }
@@ -994,10 +1085,13 @@ export function createProgram(): Command {
     .name("agenticflow")
     .description(
       "AgenticFlow CLI for agent-native API operations.\n\n" +
-      "  AI agents: run `af bootstrap --json` to get started in one command.",
+      "  AI agents: run `af bootstrap --compact --json` first, then deploy a blueprint:\n" +
+      "    af blueprints list --kind workflow|agent|workforce --json   (or --gateway for Pixel ML AI Gateway tools)\n" +
+      "    af <kind> init --blueprint <id> --json   → then run it. Build by hand only when no blueprint fits.",
     )
     .version(pkgVersion)
     .option("--api-key <key>", "API key for authentication")
+    .option("--base-url <url>", "API base URL (or AGENTICFLOW_BASE_URL)")
     .option("--workspace-id <id>", "Default workspace ID")
     .option("--project-id <id>", "Default project ID")
     .option("--spec-file <path>", "Path to OpenAPI spec JSON file")
@@ -1148,41 +1242,61 @@ export function createProgram(): Command {
   program
     .command("bootstrap")
     .description("Single-command AI agent setup: verify auth, list agents, return schemas. Combines context + doctor + schema + agent list.")
-    .option("--strict", "Exit non-zero when the backend health check fails. Useful in CI / for scripts that shouldn't proceed into a degraded workspace.")
+    .option("--strict", "Exit non-zero when auth, connectivity or any workspace snapshot read fails.")
+    .option("--compact", "Small output for agents (~10 KB): blueprint counts and Gateway ids instead of all 390+ blueprints")
     .action(async (opts) => {
-      // Combine everything an AI needs in one response
-      const client = buildClient(program.opts());
+      const client = buildClient(program.opts(), 10_000);
       const token = resolveToken(program.opts());
-
+      const dataErrors: Record<string, ReadError> = {};
       let health = false;
       let healthError: string | null = null;
-      let agents: unknown[] = [];
       try {
-        const sdk = client.sdk;
-        const resp = await sdk.get("/v1/health");
-        health = resp.ok;
-        if (!resp.ok) healthError = `HTTP ${resp.statusCode}`;
+        health = (await client.sdk.get("/v1/health")).ok;
       } catch (err) {
-        healthError = err instanceof Error ? err.message : String(err);
+        healthError = describeReadError(err).message;
+      }
+      const auth = await checkAuthentication(client, token, 10);
+      const agents = auth.agents;
+      if (auth.error) dataErrors.agents = auth.error;
+      let workforces: unknown[] = [];
+      if (auth.authenticated) {
+        try {
+          const rows = await client.workforces.list({ limit: 10 });
+          if (!Array.isArray(rows) || rows.some(row => !isRecordValue(row))) {
+            throw new Error("Invalid workforces response: expected a list of workforce records.");
+          }
+          workforces = rows;
+        } catch (err) {
+          dataErrors.workforces = describeReadError(err);
+        }
       }
 
-      try {
-        agents = (await client.agents.list({ limit: 10 })) as unknown[];
-      } catch { /* no agents or unauth — list stays empty */ }
+      // Providers: which model/tool connections the project has. PixelML is an
+      // optional provider (like openai/anthropic) that unlocks the Gateway catalog.
+      let providers: Record<string, unknown> = {};
+      if (auth.authenticated) try {
+        const rows = await listAllConnections(client, {
+          workspaceId: resolveWorkspaceId(program.opts().workspaceId),
+          projectId: resolveProjectId(program.opts().projectId),
+        });
+        const categories = [...new Set(rows.map((row) => row.category).filter((c): c is string => typeof c === "string" && c !== "mcp"))].sort();
+        const pixelml = pickConnection(rows, "pixelml");
+        providers = {
+          connected_categories: categories,
+          mcp_connections: rows.filter((row) => row.category === "mcp").length,
+          pixelml: pixelml
+            ? { connected: true, connection_id: pixelml.id, next: "af pixelml status --json  # ~3,000 Gateway tools; af blueprints list --gateway --json" }
+            : {
+                connected: false,
+                optional: true,
+                note: "Built-in tools work without it. Add PixelML for ~3,000 Gateway tools (web, business, SEO, social, commerce, finance, media).",
+                setup: `API key at ${PIXELML_PLATFORM_URL}, then ${pixelmlConnectionsUrl(resolveWorkspaceId(program.opts().workspaceId))}`,
+              },
+        };
+      } catch (err) { dataErrors.providers = describeReadError(err); }
 
-      // Workforces are the AgenticFlow-native multi-agent primitive. Fetch
-      // the first 10 for the bootstrap snapshot. Tolerate failure (endpoint
-      // may 404 in very old backends).
-      let workforces: unknown[] = [];
-      try {
-        workforces = (await client.workforces.list({ limit: 10 })) as unknown[];
-      } catch { /* no workforces or unauth */ }
-
-      // Annotate data-freshness so callers know whether the empty arrays mean
-      // "nothing there" or "couldn't verify because backend was unreachable".
-      // Matches codex-round-1 friction point F1 — previously an empty agents[]
-      // looked identical whether the workspace was empty or the API was down.
-      const dataFresh = health;
+      const authenticated = auth.authenticated && !Object.values(dataErrors).some(error => error.status_code === 401 || error.status_code === 403);
+      const dataFresh = health && authenticated && Object.keys(dataErrors).length === 0;
       printResult({
         schema: "agenticflow.bootstrap.v1",
         // PDCA 2026-04-14: real users hit name collisions (Python tool
@@ -1197,16 +1311,19 @@ export function createProgram(): Command {
           do_not_use: "npx af  (that fetches an unrelated npm package, NOT the AgenticFlow CLI)",
         },
         auth: {
-          authenticated: !!token,
+          authenticated,
+          token_present: !!token,
+          error: auth.error,
           health,
           health_error: healthError,
           workspace_id: client.sdk.workspaceId,
           project_id: client.sdk.projectId,
         },
         data_fresh: dataFresh,
+        data_errors: dataErrors,
         data_fresh_hint: dataFresh
           ? undefined
-          : "Backend unreachable — `agents`, `workforces`, and the `blueprints` array are the local/bundled shape only. Empty lists DO NOT mean 'nothing in your workspace'. Fix network/auth before mutating.",
+          : "Workspace snapshot is incomplete — inspect data_errors and auth. Empty lists are unverified when their read failed. Blueprints are bundled locally. Fix access/connectivity before mutating.",
         agents: Array.isArray(agents)
           ? agents.slice(0, 10).map((a) => {
             const ag = a as Record<string, unknown>;
@@ -1243,15 +1360,11 @@ export function createProgram(): Command {
           get_playbook: "af playbook <topic>",
           get_changelog: "af changelog --json",
         },
-        models: [
-          "agenticflow/gemma-4-31b-it",
-          "agenticflow/gemma-4-26b-a4b-it",
-          "agenticflow/gemini-2.0-flash",
-          "agenticflow/gpt-4o-mini",
-          "agenticflow/deepseek-v3.2",
-          "agenticflow/qwen-3.5-flash",
-        ],
-        blueprints: listBlueprints().map((b) => {
+        models: KNOWN_MODELS,
+        models_source: "bundled; use node-types dynamic-options --name llm --field-name model for the live catalog",
+        providers,
+        ...(opts.compact ? { blueprints_summary: summarizeBlueprints() } : {}),
+        blueprints: opts.compact ? undefined : listBlueprints().map((b) => {
           const k = blueprintKind(b);
           return {
             id: b.id,
@@ -1265,6 +1378,7 @@ export function createProgram(): Command {
             agents: b.agents.length,
             node_count: b.workflowNodes?.length ?? 0,
             use_cases: b.useCases ?? null,
+            uses_pixelml_gateway: usesPixelMLGateway(b),
             // Deploy verb matches kind: workflow/agent/workforce → af <verb> init
             deploy_command: `af ${k} init --blueprint ${b.id} --json`,
             native_target: k,
@@ -1282,8 +1396,8 @@ export function createProgram(): Command {
       });
       // --strict turns degraded-backend into a non-zero exit so CI / automation
       // doesn't race ahead into mutations against an unreachable API.
-      if (opts.strict && !health) {
-        process.exit(1);
+      if (opts.strict && !dataFresh) {
+        process.exitCode = 1;
       }
     });
 
@@ -1322,7 +1436,9 @@ export function createProgram(): Command {
         printResult({
           schema: "agenticflow.context.v1",
           invariants: [
-            "ALWAYS run `af bootstrap --json` first — it returns everything (auth, agents, workforces, blueprints, playbooks, what's new) in one call",
+            "ALWAYS run `af bootstrap --compact --json` first — auth, providers, agents, workforces, a blueprint summary, playbooks and what's new in ~10 KB (without --compact it lists all 390+ blueprints, ~160 KB)",
+            "PREFER a blueprint to a hand-built payload: `af blueprints list --kind workflow|agent|workforce --json` (or `--gateway`), then the entry's `deploy_command`. A blueprint is tested, wired and validated; hand-build only when none fits",
+            "FOR live web, business, SEO, social, commerce, finance or media data: `af pixelml status --json` (PixelML is optional; built-in tools work without it), then `af blueprints list --gateway --json`. Gateway agents: `af agent init --blueprint gateway-research-agent|gateway-growth-agent|gateway-lead-researcher`",
             "ALWAYS use --json for machine-readable output in automation",
             "ALWAYS use --dry-run before mutating create/deploy commands you're not 100% sure about",
             "ALWAYS use --fields on list commands (saves context window)",
@@ -1335,12 +1451,13 @@ export function createProgram(): Command {
             "NEVER hard-code IDs — fetch dynamically via list/get",
           ],
           bootstrap_sequence: [
-            "af bootstrap --json                            # single-call orientation (auth + agents + workforces + blueprints + playbooks + whats_new)",
+            "af bootstrap --compact --json                  # single-call orientation (~10 KB)",
+            "af blueprints list --kind workflow --fields id,name,deploy_command --json   # pick a ready blueprint",
             "af playbook first-touch                        # read the canonical onboarding walkthrough",
             "af schema <resource> --json                    # inspect payload shape for the resource you're about to touch",
           ],
           journey: [
-            "1. Orient: af bootstrap --json",
+            "1. Orient: af bootstrap --compact --json   (then: af blueprints list --json → af <kind> init --blueprint <id>)",
             "2. Learn:  af playbook <topic>   (migrate-from-paperclip, mcp-client-quirks, amazon-seller, …)",
             "3. Shape:  af schema <resource> [--field <name>]",
             "4. Preview: af <resource> create --body @file --dry-run --json",
@@ -1351,7 +1468,9 @@ export function createProgram(): Command {
             "9. Cleanup: af <resource> delete --<resource>-id <id> --json",
           ],
           discovery: {
-            bootstrap: "af bootstrap --json",
+            bootstrap: "af bootstrap --compact --json",
+            blueprints: "af blueprints list --kind workflow|agent|workforce --json",
+            pixelml_gateway: "af pixelml status --json",
             schemas: "af schema --json",
             schema_field: "af schema <resource> --field <name> --json",
             capabilities: "af discover --json",
@@ -1381,11 +1500,12 @@ export function createProgram(): Command {
         console.log("");
         console.log("If you are an AI agent, run: af context --json");
         console.log("");
-        console.log("Quick start (run bootstrap first — it returns everything):");
-        console.log("  1. af bootstrap --json               # auth + agents + models + blueprints + whats_new");
-        console.log("  2. af agent run --agent-id <id> --message \"Hi\" --json   # talk to an agent");
-        console.log("  3. af paperclip init --blueprint amazon-seller --json    # deploy a team");
-        console.log("  4. af changelog --json               # see what's new");
+        console.log("Quick start:");
+        console.log("  1. af bootstrap --compact --json     # auth + providers + agents + blueprint summary + whats_new");
+        console.log("  2. af blueprints list --kind workflow --fields id,name,deploy_command --json   # or --kind agent|workforce, or --gateway");
+        console.log("  3. af workflow init --blueprint <id> --json            # deploy (agent init / workforce init for other kinds)");
+        console.log("  4. af workflow run --workflow-id <id> --input '{...}' --wait --json");
+        console.log("  5. af pixelml status --json          # optional Pixel ML AI Gateway: ~3,000 live-data and media tools");
         console.log("");
         console.log("Discovery:");
         console.log("  af schema <resource> --json          # payload format for any resource");
@@ -1568,7 +1688,8 @@ export function createProgram(): Command {
     .option("--strict", "Exit non-zero when any required check fails")
     .action(async (opts) => {
       const parentOpts = program.opts();
-      const baseUrl = DEFAULT_BASE_URL;
+      const baseUrl = resolveBaseUrl(parentOpts);
+      const client = buildClient(parentOpts, 10_000);
       const token = resolveToken(parentOpts);
       const wsId = resolveWorkspaceId(parentOpts.workspaceId);
       const projId = resolveProjectId(parentOpts.projectId);
@@ -1576,24 +1697,29 @@ export function createProgram(): Command {
       const registry = loadRegistry(specFile);
       const configPath = defaultAuthConfigPath();
       const configExists = existsSync(configPath);
-      const tokenSource = parentOpts.apiKey ? "flag" : (process.env[AUTH_ENV_API_KEY] ? "env" : (configExists ? "config" : "none"));
+      const credentialSource = tokenSource(parentOpts);
 
       // Health check
       let healthOk = false;
       let healthStatus = 0;
       let healthError = "";
       try {
-        const response = await fetch(`${baseUrl.replace(/\/+$/, "")}/v1/health`);
+        const response = await client.sdk.get("/v1/health");
         healthOk = response.ok;
-        healthStatus = response.status;
+        healthStatus = response.statusCode;
       } catch (err) {
         healthError = err instanceof Error ? err.message : String(err);
+        if (err instanceof APIError) healthStatus = err.statusCode;
       }
 
+      const auth = await checkAuthentication(client, token);
       const checks = {
         config: configExists,
         token: !!token,
-        tokenSource,
+        tokenSource: credentialSource,
+        authenticated: auth.authenticated,
+        auth_error: auth.error?.message ?? null,
+        auth_status: auth.error?.status_code ?? (auth.authenticated ? 200 : null),
         workspaceId: wsId ?? null,
         projectId: projId ?? null,
         baseUrl,
@@ -1604,7 +1730,7 @@ export function createProgram(): Command {
         operationsLoaded: registry?.listOperations().length ?? 0,
       };
 
-      const hasFailures = !checks.token || !checks.health || checks.operationsLoaded <= 0;
+      const hasFailures = !checks.authenticated || !checks.health || checks.operationsLoaded <= 0;
 
       if (opts.json || parentOpts.json) {
         printJson({ schema: DOCTOR_SCHEMA_VERSION, ...checks });
@@ -1619,7 +1745,8 @@ export function createProgram(): Command {
         console.log(` └ Platform: ${process.platform} ${process.arch}`);
         console.log("");
         console.log(" Authentication");
-        console.log(` └ API Key: ${token ? `${ok(true)} present ${dim(`(source: ${tokenSource})`)}` : `${ok(false)} not set`}`);
+        console.log(` └ API Key: ${token ? `${ok(true)} present ${dim(`(source: ${credentialSource})`)}` : `${ok(false)} not set`}`);
+        console.log(` └ Verified: ${ok(auth.authenticated)}${auth.error ? ` ${auth.error.message}` : ""}`);
         console.log(` └ Workspace ID: ${wsId ?? "not set"}`);
         console.log(` └ Project ID: ${projId ?? "not set"}`);
         console.log(` └ Config: ${configExists ? configPath : `${ok(false)} not found`}`);
@@ -1817,10 +1944,10 @@ export function createProgram(): Command {
       const parentOpts = program.opts();
 
       // Non-interactive mode: if all values provided via flags/env, skip prompts
-      const flagApiKey = parentOpts.apiKey || process.env[AGENTICFLOW_API_KEY];
+      const flagApiKey = parentOpts.apiKey || process.env[AGENTICFLOW_API_KEY] || process.env[AUTH_ENV_API_KEY];
       const flagWsId = parentOpts.workspaceId || process.env["AGENTICFLOW_WORKSPACE_ID"];
       const flagProjId = parentOpts.projectId || process.env["AGENTICFLOW_PROJECT_ID"];
-      const nonInteractive = !!(flagApiKey && process.stdin.isTTY === undefined);
+      const nonInteractive = !process.stdin.isTTY;
 
       let apiKey: string;
       let workspaceId: string;
@@ -1838,22 +1965,16 @@ export function createProgram(): Command {
         projectId = flagProjId ?? "";
       } else {
         // Interactive mode
-        const rl = createInterface({ input: process.stdin, output: process.stdout });
-        const ask = (q: string): Promise<string> =>
-          new Promise((res) => rl.question(q, (a) => res(a.trim())));
-
-        if (!isJsonFlagEnabled()) console.log("\nAgenticFlow Login\n");
-
-        apiKey = flagApiKey || await ask("  API Key: ");
-        if (!apiKey) { console.error("\nAPI key is required."); rl.close(); process.exit(1); }
-        if (flagApiKey) console.log("  API Key: ••••••••");
-
-        workspaceId = flagWsId || await ask("  Workspace ID: ");
-        if (flagWsId) console.log(`  Workspace ID: ${flagWsId}`);
-
-        projectId = flagProjId || await ask("  Project ID: ");
-        if (flagProjId) console.log(`  Project ID: ${flagProjId}`);
-        rl.close();
+        if (nonInteractive) fail("missing_credentials", "API key is required for non-interactive login.", "Set AGENTICFLOW_API_KEY or pass --api-key.");
+        if (!isJsonFlagEnabled()) console.error("\nAgenticFlow Login\n");
+        try {
+          apiKey = flagApiKey || await readAuthInput("  API Key: ", true);
+          if (!apiKey) fail("missing_credentials", "API key is required.");
+          workspaceId = flagWsId || await readAuthInput("  Workspace ID: ");
+          projectId = flagProjId || await readAuthInput("  Project ID: ");
+        } catch (error) {
+          fail("input_cancelled", error instanceof Error ? error.message : String(error));
+        }
       }
 
       const configPath = defaultAuthConfigPath();
@@ -1862,13 +1983,11 @@ export function createProgram(): Command {
       const profile: Record<string, string> = { api_key: apiKey };
       if (workspaceId) profile["workspace_id"] = workspaceId;
       if (projectId) profile["project_id"] = projectId;
-      profiles[opts.profile] = profile;
-      if (!config["default_profile"]) config["default_profile"] = opts.profile;
-      config["profiles"] = profiles;
-
-      mkdirSync(dirname(configPath), { recursive: true });
-      writeFileSync(configPath, JSON.stringify(config, null, 2) + "\n", "utf-8");
-      console.log(`Saved to profile '${opts.profile}' at ${configPath}`);
+      config["default_profile"] = opts.profile;
+      config["profiles"] = { ...profiles, [opts.profile]: profile };
+      writePrivateAuthFile(configPath, config);
+      if (isJsonFlagEnabled()) printJson({ schema: "agenticflow.auth.v1", saved: true, profile: opts.profile, config_path: configPath });
+      else console.log(`Saved to profile '${opts.profile}' at ${configPath}`);
     });
 
   // ═════════════════════════════════════════════════════════════════
@@ -1882,22 +2001,22 @@ export function createProgram(): Command {
     .action(async (opts) => {
       const configPath = defaultAuthConfigPath();
       if (!existsSync(configPath)) {
-        console.log("No credentials found. Already logged out.");
+        if (isJsonFlagEnabled()) printJson({ schema: "agenticflow.auth.v1", removed: false, profile: opts.profile ?? null });
+        else console.log("No credentials found. Already logged out.");
         return;
       }
 
       if (!opts.yes) {
-        const rl = createInterface({ input: process.stdin, output: process.stdout });
-        const answer = await new Promise<string>((res) =>
-          rl.question(
-            opts.profile
-              ? `Remove profile '${opts.profile}'? (y/N) `
-              : "Remove all saved credentials? (y/N) ",
-            (a) => { res(a.trim().toLowerCase()); rl.close(); },
-          ),
-        );
+        if (!process.stdin.isTTY) fail("confirmation_required", "Non-interactive logout requires --yes.");
+        let answer: string;
+        try {
+          answer = (await readAuthInput(opts.profile ? `Remove profile '${opts.profile}'? (y/N) ` : "Remove all saved credentials? (y/N) ")).toLowerCase();
+        } catch (error) {
+          fail("input_cancelled", error instanceof Error ? error.message : String(error));
+        }
         if (answer !== "y" && answer !== "yes") {
-          console.log("Cancelled.");
+          if (isJsonFlagEnabled()) printJson({ schema: "agenticflow.auth.v1", removed: false, cancelled: true });
+          else console.log("Cancelled.");
           return;
         }
       }
@@ -1912,15 +2031,18 @@ export function createProgram(): Command {
             const remaining = Object.keys(profiles);
             config["default_profile"] = remaining[0] ?? "default";
           }
-          writeFileSync(configPath, JSON.stringify(config, null, 2) + "\n", "utf-8");
-          console.log(`✓ Removed profile '${opts.profile}'.`);
+          writePrivateAuthFile(configPath, config);
+          if (isJsonFlagEnabled()) printJson({ schema: "agenticflow.auth.v1", removed: true, profile: opts.profile });
+          else console.log(`✓ Removed profile '${opts.profile}'.`);
         } else {
-          console.log(`Profile '${opts.profile}' not found.`);
+          if (isJsonFlagEnabled()) printJson({ schema: "agenticflow.auth.v1", removed: false, profile: opts.profile });
+          else console.log(`Profile '${opts.profile}' not found.`);
         }
       } else {
         // Remove the entire auth file
         unlinkSync(configPath);
-        console.log(`✓ Removed ${configPath}`);
+        if (isJsonFlagEnabled()) printJson({ schema: "agenticflow.auth.v1", removed: true, profile: null });
+        else console.log(`✓ Removed ${configPath}`);
       }
     });
 
@@ -1973,7 +2095,7 @@ export function createProgram(): Command {
     .option("--profile <profile>", "Profile name", "default")
     .action((opts) => {
       const envPath = resolve(opts.file);
-      if (!existsSync(envPath)) { console.error(`File not found: ${envPath}`); process.exit(1); }
+      if (!existsSync(envPath)) fail("file_not_found", `File not found: ${envPath}`);
       const content = readFileSync(envPath, "utf-8");
       const env: Record<string, string> = {};
       for (const line of content.split("\n")) {
@@ -1984,7 +2106,7 @@ export function createProgram(): Command {
       const apiKey = env["AGENTICFLOW_API_KEY"] ?? env["AGENTICFLOW_PUBLIC_API_KEY"];
       const workspaceId = env["AGENTICFLOW_WORKSPACE_ID"];
       const projectId = env["AGENTICFLOW_PROJECT_ID"];
-      if (!apiKey) { console.error("No AGENTICFLOW_API_KEY found in env file."); process.exit(1); }
+      if (!apiKey) fail("missing_credentials", "No AGENTICFLOW_API_KEY or AGENTICFLOW_PUBLIC_API_KEY found in env file.");
 
       const configPath = defaultAuthConfigPath();
       const config = loadAuthFile(configPath);
@@ -1992,13 +2114,11 @@ export function createProgram(): Command {
       const profile: Record<string, string> = { api_key: apiKey };
       if (workspaceId) profile["workspace_id"] = workspaceId;
       if (projectId) profile["project_id"] = projectId;
-      profiles[opts.profile] = profile;
-      if (!config["default_profile"]) config["default_profile"] = opts.profile;
-      config["profiles"] = profiles;
-
-      mkdirSync(dirname(configPath), { recursive: true });
-      writeFileSync(configPath, JSON.stringify(config, null, 2) + "\n", "utf-8");
-      console.log(`Imported credentials to profile '${opts.profile}' at ${configPath}`);
+      config["default_profile"] = opts.profile;
+      config["profiles"] = { ...profiles, [opts.profile]: profile };
+      writePrivateAuthFile(configPath, config);
+      if (isJsonFlagEnabled()) printJson({ schema: "agenticflow.auth.v1", saved: true, profile: opts.profile, config_path: configPath });
+      else console.log(`Imported credentials to profile '${opts.profile}' at ${configPath}`);
     });
 
   // ═════════════════════════════════════════════════════════════════
@@ -2065,7 +2185,7 @@ export function createProgram(): Command {
     .option("--dry-run", "Show request without executing")
     .action(async (opts) => {
       const parentOpts = program.opts();
-      const baseUrl = DEFAULT_BASE_URL;
+      const baseUrl = resolveBaseUrl(parentOpts);
       const token = resolveToken(parentOpts);
       const specFile = parentOpts.specFile ?? defaultSpecPath();
       const registry = loadRegistry(specFile);
@@ -2169,7 +2289,7 @@ export function createProgram(): Command {
     .option("--json", "JSON output")
     .action(async (opts) => {
       const parentOpts = program.opts();
-      const baseUrl = DEFAULT_BASE_URL;
+      const baseUrl = resolveBaseUrl(parentOpts);
       const token = resolveToken(parentOpts);
       const limit = parseOptionalInteger(opts.limit as string | undefined, "--limit", 1) ?? 100;
       const offset = parseOptionalInteger(opts.offset as string | undefined, "--offset", 0) ?? 0;
@@ -3002,7 +3122,8 @@ export function createProgram(): Command {
     .option("--kind <kind>", "Filter by kind: workflow | agent | workforce")
     .option("--complexity <n>", "Filter by ladder rung: 0-6 (0=simplest, 6=workforce DAG)")
     .option("--tier <n>", "[LEGACY] Filter by tier: 1 or 3 (superseded by --kind)")
-    .option("--fields <fields>", "Comma-separated fields (id,name,kind,complexity,tier,deploy_command,use_cases,description)")
+    .option("--gateway", "Only blueprints that use Pixel ML AI Gateway tools (need a PixelML connection)")
+    .option("--fields <fields>", "Comma-separated fields (id,name,kind,complexity,tier,deploy_command,use_cases,uses_pixelml_gateway,description)")
     .action((opts) => {
       const kindFilter = opts.kind as string | undefined;
       if (kindFilter && !["workflow", "agent", "workforce"].includes(kindFilter)) {
@@ -3026,9 +3147,11 @@ export function createProgram(): Command {
         use_cases: b.useCases ?? null,
         agent_count: b.agents.length,
         node_count: b.workflowNodes?.length ?? 0,
+        uses_pixelml_gateway: usesPixelMLGateway(b),
         deploy_command: deployCommandForBlueprint(b),
       }));
       let filtered = all;
+      if (opts.gateway) filtered = filtered.filter((b) => b.uses_pixelml_gateway);
       if (kindFilter) filtered = filtered.filter((b) => b.kind === kindFilter);
       if (complexityFilter != null) filtered = filtered.filter((b) => b.complexity === complexityFilter);
       if (tierFilter != null) filtered = filtered.filter((b) => b.tier === tierFilter);
@@ -3039,10 +3162,11 @@ export function createProgram(): Command {
     .command("get")
     .aliases(["show"])
     .description("Get full details of a specific blueprint (agents, plugins, starter tasks, or workflow nodes). Alias: `show`.")
+    .argument("[id]", "Blueprint id (same as --id)")
     .option("--id <id>", "Blueprint id (e.g. research-assistant, dev-shop, summarize-url)")
     .option("--blueprint <id>", "Alias for --id")
-    .action((opts) => {
-      const id = (opts.id as string | undefined) ?? (opts.blueprint as string | undefined);
+    .action((positionalId: string | undefined, opts) => {
+      const id = (opts.id as string | undefined) ?? (opts.blueprint as string | undefined) ?? positionalId;
       if (!id) {
         fail(
           "missing_required_option",
@@ -4100,10 +4224,9 @@ export function createProgram(): Command {
             try {
               const wsId = opts.workspaceId as string | undefined ?? resolveWorkspaceId(parentOpts.workspaceId);
               const projId = resolveProjectId(parentOpts.projectId);
-              const connections = await client.connections.list({
+              const connections = await listAllConnections(client, {
                 workspaceId: wsId,
                 projectId: projId,
-                limit: 200,
               }) as Record<string, unknown>[];
               if (Array.isArray(connections)) {
                 const category = skill.connection_category.toLowerCase();
@@ -4382,17 +4505,19 @@ export function createProgram(): Command {
       // Auto-discover an LLM-provider connection if the blueprint needs one.
       let llmConnectionId: string | null = (opts.llmConnectionId as string | undefined) ?? null;
       let pixelmlConnectionId: string | null = null;
-      const needsLLM = (b.workflowNodes ?? []).some((n) => n.nodeType === "llm");
-      const needsPixelML = JSON.stringify(b.workflowNodes ?? []).match(/\"(?:pml_llm|pml_run_tool|ai_decision|ai_switch)\"/);
-      if ((needsLLM || needsPixelML) && !opts.dryRun) {
-        try {
-          const conns = (await initClient.connections.list()) as Array<{ id: string; category?: string }>;
-          if (needsLLM && !llmConnectionId) llmConnectionId = findWorkspaceLLMConnection(conns);
-          if (needsPixelML) pixelmlConnectionId = findWorkspaceConnection(conns, "pixelml");
-        } catch {
-          // Tolerate list failure; fall through with llmConnectionId=null so the
-          // warning fires below.
-        }
+      const requirements = workflowBlueprintToPayload(b, {
+        projectId: projectId ?? "DRY_RUN_PROJECT_ID",
+        llmConnectionId,
+      }).missing_connections;
+      const needsLLM = requirements.some(category => category.startsWith("llm-provider"));
+      const needsPixelML = requirements.includes("pixelml");
+      if (!opts.dryRun && (needsLLM || needsPixelML)) {
+        const conns = await listAllConnections(initClient, {
+          workspaceId: opts.workspaceId ?? program.opts().workspaceId,
+          projectId,
+        });
+        if (needsLLM && !llmConnectionId) llmConnectionId = findWorkspaceLLMConnection(conns);
+        if (needsPixelML) pixelmlConnectionId = findWorkspaceConnection(conns, "pixelml");
       }
 
       let translated: import("./blueprint-to-workflow.js").WorkflowBlueprintTranslation;
@@ -4412,7 +4537,9 @@ export function createProgram(): Command {
         fail(
           "missing_connection",
           `Workflow "${b.id}" requires a connection that wasn't found in the workspace: ${translated.missing_connections.join(", ")}.`,
-          `Create one via \`af connections create --body ...\` or in the UI, then re-run. Alternatively pass --llm-connection-id <id> to use a specific existing connection.`,
+          translated.missing_connections.includes("pixelml")
+            ? pixelmlConnectionHint(resolveWorkspaceId(program.opts().workspaceId))
+            : `Create one via \`af connections create --body ...\` or in the UI, then re-run. Alternatively pass --llm-connection-id <id> to use a specific existing connection.`,
         );
       }
 
@@ -4554,6 +4681,9 @@ export function createProgram(): Command {
     .option("--poll-interval <seconds>", "When --wait is set, seconds between status polls", "3")
     .option("--auto-fix-connections", "Automatically prompt to fix missing connections")
     .action(async (opts) => {
+      // Validate before POST: invalid wait options must not start a paid run.
+      const timeoutMs = (parseOptionalInteger(opts.timeout, "--timeout", 1) ?? 180) * 1000;
+      const intervalMs = (parseOptionalInteger(opts.pollInterval, "--poll-interval", 1) ?? 3) * 1000;
       const client = buildClient(program.opts());
       const token = resolveToken(program.opts());
       const body: Record<string, unknown> = { workflow_id: opts.workflowId };
@@ -4575,16 +4705,28 @@ export function createProgram(): Command {
         ? client.workflows.run(body)
         : client.workflows.runAnonymous(body);
 
+      /** One automatic retry on a short 429: agents often cannot sleep between calls. */
+      const executeRunWithRetry = async (): Promise<unknown> => {
+        try {
+          return await executeRun();
+        } catch (err) {
+          const payload = err instanceof APIError ? (err.payload as Record<string, unknown> | null) : null;
+          const seconds = Number(payload?.["retry_after_seconds"] ?? (payload?.["detail"] as Record<string, unknown> | undefined)?.["retry_after_seconds"]);
+          if (!(err instanceof APIError) || err.statusCode !== 429 || !Number.isFinite(seconds) || seconds <= 0 || seconds > 90) throw err;
+          console.error(`Workspace run limit reached; nothing was started. Waiting ${seconds} s, then retrying once…`);
+          await new Promise((resolve) => setTimeout(resolve, seconds * 1000));
+          return executeRun();
+        }
+      };
+
       try {
-        const result = await executeRun() as Record<string, unknown>;
+        const result = await executeRunWithRetry() as Record<string, unknown>;
         // --wait: poll run-status until terminal (success / failed / cancelled)
         if (opts.wait) {
           const runId = result["id"] as string | undefined;
           if (!runId) {
             fail("request_failed", "Workflow run did not return an id — cannot poll for completion.");
           }
-          const timeoutMs = Number.parseInt(opts.timeout as string, 10) * 1000;
-          const intervalMs = Number.parseInt(opts.pollInterval as string, 10) * 1000;
           const startedAt = Date.now();
           let lastStatus = "queued";
           while (Date.now() - startedAt < timeoutMs) {
@@ -4602,7 +4744,8 @@ export function createProgram(): Command {
           fail(
             "workflow_run_timeout",
             `Workflow did not reach terminal status within ${opts.timeout}s (last status: ${lastStatus})`,
-            `Check manually: af workflow run-status --run-id ${runId} --json`,
+            `The run continues on the server. Check it with: af workflow run-status --run-id ${runId} --compact --json. ` +
+              "Do not start the workflow again for the same input: a Pixel ML AI Gateway (pml_run_tool) step can create another paid job.",
             { run_id: runId, last_status: lastStatus },
           );
           return;
@@ -4610,17 +4753,26 @@ export function createProgram(): Command {
         // Default (no --wait): return the queued status + remind user how to poll
         printResult({
           ...result,
-          _note: `Run queued. To see the output, poll: af workflow run-status --run-id ${result["id"]} --json, OR re-run with --wait to block until completion.`,
+          _note: `Run queued. To see the output, poll: af workflow run-status --run-id ${result["id"]} --json. Do not start another run for the same input.`,
         });
       } catch (err) {
         const errMsg = err instanceof Error ? err.message : String(err);
         // Detect "Connection X not found" pattern
         const connMatch = errMsg.match(/[Cc]onnection\s+([0-9a-f-]{36})\s+not\s+found/);
         if (!connMatch) {
+          if (err instanceof APIError) {
+            fail("request_failed", errMsg, hintForStatus(err.statusCode, err.payload),
+              { status_code: err.statusCode, ...(err.payload != null ? { payload: err.payload } : {}) });
+          }
           fail("request_failed", errMsg);
         }
 
         const missingConnId = connMatch[1];
+        if (!opts.autoFixConnections || !process.stdin.isTTY || isJsonFlagEnabled()) {
+          fail("missing_connection", errMsg,
+            "Fix the workflow connection explicitly, or run with --auto-fix-connections in an interactive terminal without --json.",
+            { connection_id: missingConnId, workflow_id: opts.workflowId });
+        }
         console.error(`\n⚠  Connection ${missingConnId} not found.`);
         console.error("   Attempting smart connection resolution...\n");
 
@@ -4667,10 +4819,9 @@ export function createProgram(): Command {
           // 4. Fetch available connections
           const wsId = resolveWorkspaceId(program.opts().workspaceId);
           const projId = resolveProjectId(program.opts().projectId);
-          const connections = await client.connections.list({
+          const connections = await listAllConnections(client, {
             workspaceId: wsId,
             projectId: projId,
-            limit: 200,
           }) as Record<string, unknown>[];
 
           if (!Array.isArray(connections) || connections.length === 0) {
@@ -4766,6 +4917,7 @@ export function createProgram(): Command {
     .description("Get workflow run status. Accepts --run-id (alias) or --workflow-run-id (canonical).")
     .option("--workflow-run-id <id>", "Workflow run ID (canonical)")
     .option("--run-id <id>", "Alias for --workflow-run-id (returned as `id` from `workflow run`)")
+    .option("--compact", "Only status, per-step status/error/output and the run output (drops the workflow config)")
     .action(async (opts) => {
       const client = buildClient(program.opts());
       const token = resolveToken(program.opts());
@@ -4777,11 +4929,12 @@ export function createProgram(): Command {
           "Pass --workflow-run-id <id> or --run-id <id> (alias). The id is returned as `id` from `af workflow run`.",
         );
       }
-      if (token) {
-        await run(() => client.workflows.getRun(runId as string));
-      } else {
-        await run(() => client.workflows.getRunAnonymous(runId as string));
-      }
+      const fetchRun = () => (token ? client.workflows.getRun(runId as string) : client.workflows.getRunAnonymous(runId as string));
+      await run(async () => {
+        const result = (await fetchRun()) as Record<string, unknown>;
+        if (["failed", "cancelled", "error"].includes(String(result["status"]))) process.exitCode = 2;
+        return opts.compact ? compactRun(result) : result;
+      });
     });
 
   workflowCmd
@@ -4855,14 +5008,15 @@ export function createProgram(): Command {
     .option("--limit <n>", "Limit")
     .option("--offset <n>", "Offset")
     .option("--sort-order <order>", "Sort order (asc|desc)")
+    .option("--fields <fields>", "Comma-separated fields to return (e.g. id,status,created_at)")
     .action(async (opts) => {
       const client = buildClient(program.opts());
-      await run(() => client.workflows.listRuns(opts.workflowId, {
+      await run(async () => applyFieldsFilter(await client.workflows.listRuns(opts.workflowId, {
         workspaceId: opts.workspaceId,
         limit: parseOptionalInteger(opts.limit as string | undefined, "--limit", 1),
         offset: parseOptionalInteger(opts.offset as string | undefined, "--offset", 0),
         sortOrder: opts.sortOrder,
-      }));
+      }), opts.fields as string | undefined));
     });
 
   workflowCmd
@@ -5047,21 +5201,38 @@ export function createProgram(): Command {
       const token = resolveToken(program.opts());
       const body = loadJsonPayload(opts.body);
       ensureLocalValidation("agent.stream", validateAgentStreamPayload(body));
-      const streamBody = body as import("@pixelml/agenticflow-sdk").StreamRequest;
+      const streamBody = withMessageIds(body as import("@pixelml/agenticflow-sdk").StreamRequest);
       try {
         const stream = token
           ? await client.agents.stream(opts.agentId, streamBody)
           : await client.agents.streamAnonymous(opts.agentId, streamBody);
-        const text = await stream.text();
+        const parts = await stream.parts();
+        const text = parts.filter(part => part.type === "textDelta").map(part => String(part.value)).join("");
+        const errors = parts.filter(part => part.type === "error").map(part =>
+          typeof part.value === "string" ? part.value : JSON.stringify(part.value));
+        const finish = parts.filter(part => part.type === "finish").at(-1);
+        const finishReason = isRecordValue(finish?.value) ? finish.value["finishReason"] : undefined;
+        const status = errors.length || finishReason === "error" ? "failed"
+          : finishReason === "length" ? "truncated"
+          : finishReason === "tool-calls" ? "pending"
+          : finishReason === "stop" ? "completed" : "failed";
+        const error = errors.at(-1) ?? (status === "failed" ? "Stream ended without a successful terminal finish event." : null);
         if (isJsonFlagEnabled()) {
           printResult({
             schema: "agenticflow.agent.stream.v1",
             agent_id: opts.agentId,
             response: text,
+            status,
+            thread_id: stream.threadId ?? streamBody.id,
+            message_id: stream.userMessageId ?? streamBody.messages.filter(message => message.role === "user").at(-1)?.id,
+            finish_reason: finishReason ?? null,
+            ...(error ? { error } : {}),
           });
         } else {
           console.log(text);
+          if (status !== "completed") console.error(error ?? `Agent stream ${status}.`);
         }
+        if (status !== "completed") process.exitCode = 2;
       } catch (err) {
         const message = err instanceof Error ? err.message : String(err);
         fail("stream_failed", message);
@@ -5074,6 +5245,7 @@ export function createProgram(): Command {
     .requiredOption("--agent-id <id>", "Agent ID")
     .requiredOption("--message <message>", "Message to send")
     .option("--thread-id <id>", "Thread ID for conversation continuity")
+    .option("--message-id <id>", "Message ID from an earlier run; with the same --thread-id and --message it resumes a pending Gateway tool job")
     .option("--timeout <seconds>", "Max seconds to wait for result", "120")
     .option("--poll-interval <seconds>", "Seconds between status checks", "2")
     .action(async (opts) => {
@@ -5084,9 +5256,10 @@ export function createProgram(): Command {
       if (!opts.message || !opts.message.trim()) {
         fail("invalid_option_value", "message cannot be empty");
       }
-      const timeout = Number.parseInt(opts.timeout, 10);
-      if (timeout <= 0) {
-        fail("invalid_option_value", `Invalid --timeout: ${opts.timeout}. Must be a positive number of seconds.`);
+      const timeout = parseOptionalInteger(opts.timeout, "--timeout", 1) ?? 120;
+      const pollInterval = parseOptionalInteger(opts.pollInterval, "--poll-interval", 1) ?? 2;
+      if (opts.messageId && !opts.threadId) {
+        fail("invalid_option_value", "--message-id requires the original --thread-id to resume a run.");
       }
       if (opts.threadId) {
         const uuidRe = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
@@ -5105,17 +5278,38 @@ export function createProgram(): Command {
         const result = await client.agents.run(opts.agentId, {
           message: opts.message,
           threadId: opts.threadId,
-          timeoutMs: Number.parseInt(opts.timeout, 10) * 1000,
-          pollIntervalMs: Number.parseInt(opts.pollInterval, 10) * 1000,
+          messageId: opts.messageId,
+          timeoutMs: timeout * 1000,
+          pollIntervalMs: pollInterval * 1000,
         });
 
-        if (result.status === "failed") {
-          fail("agent_run_failed", `Agent run failed (thread: ${result.threadId})`);
+        const usedGateway = (result.toolCalls ?? []).some((name) => name.startsWith("pixelml_"));
+        const shellQuote = (value: string) => `'${value.replace(/'/g, "'\\''")}'`;
+        const resumeCmd = `af agent run --agent-id ${shellQuote(opts.agentId)} --thread-id ${shellQuote(result.threadId)} --message-id ${shellQuote(result.messageId ?? "")} --message ${shellQuote(opts.message)} --json`;
+        const runDetails = { thread_id: result.threadId, message_id: result.messageId, response: result.response, finish_reason: result.finishReason ?? null, tool_calls: result.toolCalls ?? [], resumes: result.resumes ?? 0, error: result.error ?? null };
+        if (result.status === "pending") {
+          fail("agent_run_pending", "The agent's tool job is still pending.",
+            `Keep the same thread and message IDs. To explicitly resume the existing job: ${resumeCmd}`, runDetails);
+        }
+        if (result.status === "truncated") {
+          fail("agent_run_truncated", "The agent response was truncated before completion.",
+            `Inspect: af agent-threads messages --thread-id ${result.threadId} --json`, runDetails);
+        }
+        if (result.status === "failed" || (result.status !== "completed" && result.error)) {
+          fail("agent_run_failed",
+            `Agent run failed${result.error ? `: ${result.error}` : ""} (thread: ${result.threadId})`,
+            usedGateway
+              ? `A Pixel ML AI Gateway tool was called. Inspect the existing job before deciding whether to resume: ${resumeCmd}.`
+              : `Inspect: af agent-threads messages --thread-id ${result.threadId} --json`,
+            runDetails);
         }
         if (result.status === "timeout") {
           fail("agent_run_timeout",
             `Agent did not respond within ${opts.timeout}s`,
-            `Thread: ${result.threadId}. Check with: af agent-threads messages --thread-id ${result.threadId}`);
+            usedGateway
+              ? `A Gateway tool job may still be running. Resume it (do not start a new run) with: ${resumeCmd}`
+              : `Thread: ${result.threadId}. Check with: af agent-threads messages --thread-id ${result.threadId}`,
+            runDetails);
         }
 
         // PDCA round 2 (2026-04-14): the backend sometimes returns
@@ -5131,6 +5325,8 @@ export function createProgram(): Command {
           status: isEmpty ? "completed_empty" : result.status,
           agent_id: opts.agentId,
           thread_id: result.threadId,
+          message_id: result.messageId,
+          tool_calls: result.toolCalls ?? [],
           response: result.response,
           ...(isEmpty
             ? {
@@ -5178,10 +5374,10 @@ export function createProgram(): Command {
       "Works in any workspace (no external connections, no MAS/workforce feature). " +
       "For Tier 3 (multi-agent) blueprints, use `af workforce init --blueprint <id>` instead.",
     )
-    .requiredOption("--blueprint <slug>", "Tier 1 blueprint id (research-assistant, content-creator, api-helper). See `af bootstrap --json > blueprints[]`.")
+    .requiredOption("--blueprint <slug>", `Agent blueprint id: ${listBlueprints().filter((b) => b.tier === 1).map((b) => b.id).join(", ")}. See \`af blueprints list --kind agent --json\`.`)
     .option("--name <name>", "Agent name (defaults to blueprint name)")
     .option("--project-id <id>", "Project ID (defaults to env / auth config)")
-    .option("--model <model>", "Model for the agent (default: agenticflow/gpt-4o-mini — reliably calls tools. gemini-2.0-flash refuses on 'latest X' prompts)", "agenticflow/gpt-4o-mini")
+    .option("--model <model>", "Model for the agent", DEFAULT_MODEL)
     .option("--dry-run", "Show the agent-create payload without writing")
     .action(async (opts) => {
       const blueprint = getBlueprint(opts.blueprint as string);
@@ -5221,13 +5417,9 @@ export function createProgram(): Command {
       try {
         let connectionsByCategory: Partial<Record<"pixelml", string>> = {};
         if (!opts.dryRun && blueprint.agents.some((slot) => (slot.plugins ?? []).some((plugin) => (plugin.connectionCategory === "pixelml" || plugin.nodeTypeName === "pml_run_tool")))) {
-          try {
-            const connections = (await initClient.connections.list({ workspaceId: opts.workspaceId })) as Array<{ id: string; category?: string }>;
-            const pixelml = connections.find((connection) => connection.category === "pixelml");
-            if (pixelml) connectionsByCategory.pixelml = pixelml.id;
-          } catch {
-            // The translator emits the actionable missing-connection error.
-          }
+          const connections = await listAllConnections(initClient, { workspaceId: opts.workspaceId, projectId });
+          const pixelml = pickConnection(connections, "pixelml");
+          if (pixelml) connectionsByCategory.pixelml = pixelml.id;
         }
         if (opts.dryRun && blueprint.agents.some((slot) => (slot.plugins ?? []).some((plugin) => (plugin.connectionCategory === "pixelml" || plugin.nodeTypeName === "pml_run_tool")))) {
           connectionsByCategory.pixelml = "<workspace-pixelml-connection>";
@@ -5239,7 +5431,9 @@ export function createProgram(): Command {
           connectionsByCategory,
         });
       } catch (err) {
-        fail("invalid_blueprint", err instanceof Error ? err.message : String(err));
+        const message = err instanceof Error ? err.message : String(err);
+        fail("invalid_blueprint", message,
+          /pixelml connection/i.test(message) ? pixelmlConnectionHint(resolveWorkspaceId(program.opts().workspaceId)) : undefined);
         return; // unreachable, satisfies control flow
       }
 
@@ -5312,29 +5506,210 @@ export function createProgram(): Command {
   // ═════════════════════════════════════════════════════════════════
   // node-types  (SDK-based)
   // ═════════════════════════════════════════════════════════════════
-  const pixelmlToolsCmd = program.command('pixelml').description('PixelML catalog discovery.')
-    .command('tools').description('Search and describe tools using a PixelML connection.');
-  pixelmlToolsCmd.command('list').description('Search one bounded page of PixelML tools.')
-    .requiredOption('--connection <id>', 'PixelML connection ID')
+  // ═════════════════════════════════════════════════════════════════
+  // pixelml — Pixel ML AI Gateway (≈3,000 tools via one PixelML connection)
+  // ═════════════════════════════════════════════════════════════════
+  /** Resolve the project's PixelML connection, or fail with the onboarding hint. */
+  const resolvePixelMLConnection = async (client: AgenticFlowClient, explicit?: string): Promise<string> => {
+    if (explicit) return explicit;
+    const workspaceId = resolveWorkspaceId(program.opts().workspaceId);
+    let rows: Awaited<ReturnType<typeof listAllConnections>> = [];
+    try {
+      rows = await listAllConnections(client, { workspaceId, projectId: resolveProjectId(program.opts().projectId) });
+    } catch (err) {
+      fail("request_failed", `Could not list connections: ${err instanceof Error ? err.message : String(err)}`);
+    }
+    const match = pickConnection(rows, "pixelml");
+    if (!match) fail("pixelml_connection_missing", "No PixelML connection in the current project (PixelML is optional; Gateway tools need it).", pixelmlConnectionHint(workspaceId));
+    return match!.id;
+  };
+
+  const pixelmlCmd = program.command('pixelml').description('Pixel ML AI Gateway (optional provider): search, describe and try ~3,000 tools (web, business, SEO, social, commerce, finance, media). Start with `af pixelml status`.');
+  pixelmlCmd.command('status').description('Check the PixelML connection and catalog, and print the next commands. Run this first.')
     .option('--project-id <id>', 'Project ID')
-    .option('--search <query>', 'Server-side search')
+    .action(async (opts) => {
+      const client = buildClient(program.opts());
+      const workspaceId = resolveWorkspaceId(program.opts().workspaceId);
+      const projectId = (opts.projectId as string | undefined) ?? resolveProjectId(program.opts().projectId);
+      const rows = await listAllConnections(client, { workspaceId, projectId });
+      const match = pickConnection(rows, "pixelml");
+      if (!match) {
+        // Not an error: PixelML is optional. Built-in tools keep working.
+        printResult({
+          schema: "agenticflow.pixelml.status.v1",
+          connected: false,
+          optional: true,
+          project_id: projectId ?? null,
+          summary: "No PixelML connection. Built-in AgenticFlow tools and models work without it. Add PixelML (optional provider) to unlock ~3,000 Pixel ML AI Gateway tools.",
+          add_connection: {
+            step_1: `Get a Pixel ML API key at ${PIXELML_PLATFORM_URL}`,
+            step_2: `Add a PixelML connection at ${pixelmlConnectionsUrl(workspaceId)} (same project)`,
+            step_3: "Re-run: af pixelml status --json",
+          },
+          platform_url: PIXELML_PLATFORM_URL,
+          connections_url: pixelmlConnectionsUrl(workspaceId),
+          without_pixelml: BUILT_IN_FALLBACK_BLUEPRINTS.map((id) => {
+            const b = getBlueprint(id);
+            return b ? { id, deploy_command: deployCommandForBlueprint(b) } : null;
+          }).filter(Boolean),
+        });
+        return;
+      }
+      let catalogTotal: number | null = null;
+      let catalogError: string | null = null;
+      try {
+        const page = (await client.pixelmlTools.list({ connectionId: match!.id, projectId, limit: 1 })) as { total?: number };
+        catalogTotal = typeof page.total === "number" ? page.total : null;
+      } catch (err) {
+        catalogError = err instanceof Error ? err.message : String(err);
+        process.exitCode = 1;
+      }
+      printResult({
+        schema: "agenticflow.pixelml.status.v1",
+        connected: true,
+        connection: { id: match!.id, name: match!.name ?? null, status: match!.status ?? null },
+        project_id: projectId ?? null,
+        catalog_total: catalogTotal,
+        ...(catalogError ? { catalog_error: catalogError } : {}),
+        areas: [
+          "web search & news", "page scrape & crawl", "company & people enrichment", "work email find/verify",
+          "SEO keywords, SERP & backlinks", "ad libraries", "TikTok/Instagram/YouTube/Reddit",
+          "Amazon/Shopify/Google Maps products & reviews", "stocks & filings", "image/video/audio generation",
+        ],
+        next: [
+          'af pixelml tools list --search "<the job, not the vendor>" --limit 10 --json',
+          "af pixelml tools describe --model <tool-id> --json",
+          "af pixelml tools try --model <tool-id> --params '{...}' --json",
+          "af blueprints list --json   # entries with uses_pixelml_gateway=true deploy Gateway tools",
+          "af playbook pixelml-tools",
+        ],
+      });
+    });
+
+  const pixelmlToolsCmd = pixelmlCmd.command('tools').description('Search, describe and try Gateway tools. --connection defaults to the project PixelML connection.');
+  pixelmlToolsCmd.command('list').description('Search one page of Gateway tools (server-side search; describe the job, not the vendor).')
+    .option('--connection <id>', 'PixelML connection ID (default: the project PixelML connection)')
+    .option('--project-id <id>', 'Project ID')
+    .option('--search <query>', 'Server-side search, e.g. "keyword ideas" or "company by domain"')
     .option('--category <category>', 'Category')
     .option('--limit <n>', 'Page size (1–100)')
     .option('--offset <n>', 'Offset')
     .action(async (opts) => {
       const client = buildClient(program.opts());
-      await run(() => client.pixelmlTools.list({ connectionId: opts.connection, projectId: opts.projectId, search: opts.search, category: opts.category,
-        limit: parseOptionalInteger(opts.limit, '--limit', 1), offset: parseOptionalInteger(opts.offset, '--offset', 0) }));
+      const connectionId = await resolvePixelMLConnection(client, opts.connection);
+      const limit = parseOptionalInteger(opts.limit, '--limit', 1);
+      const offset = parseOptionalInteger(opts.offset, '--offset', 0);
+      await run(async () => {
+        type Page = { data?: Array<{ id: string }>; total?: number; [key: string]: unknown };
+        const first = (await client.pixelmlTools.list({ connectionId, projectId: opts.projectId, search: opts.search, category: opts.category, limit, offset })) as unknown as Page;
+        const words = String(opts.search ?? "").toLowerCase().split(/[^a-z0-9]+/).filter((w) => w.length >= 4 && !STOP_WORDS.has(w));
+        const blueprints = suggestGatewayBlueprints(words);
+        if ((first.total ?? first.data?.length ?? 0) > 0 || words.length < 2 || offset) {
+          return blueprints.length ? { ...first, matching_blueprints: blueprints } : first;
+        }
+        // Server search matches the whole phrase. Retry with the main words and merge.
+        const seen = new Set<string>();
+        const merged: Array<{ id: string }> = [];
+        for (const word of words.slice(0, 3)) {
+          const page = (await client.pixelmlTools.list({ connectionId, projectId: opts.projectId, search: word, category: opts.category, limit: Math.min(limit ?? 10, 10), offset: 0 })) as unknown as Page;
+          for (const row of page.data ?? []) if (!seen.has(row.id)) { seen.add(row.id); merged.push(row); }
+        }
+        return {
+          ...first,
+          data: merged,
+          search_note: `No tool matched the whole phrase "${opts.search}". Showing matches for: ${words.slice(0, 3).join(", ")}. Short job phrases work best, e.g. "keyword ideas", "company enrich", "tiktok search".`,
+          ...(blueprints.length ? { matching_blueprints: blueprints } : {}),
+        };
+      });
     });
-  pixelmlToolsCmd.command('describe').description('Describe a PixelML tool and show workflow/agent configuration examples.')
-    .requiredOption('--connection <id>', 'PixelML connection ID')
-    .requiredOption('--model <id>', 'Router tool ID')
+  pixelmlToolsCmd.command('describe').description('Describe a Gateway tool: input/output schema, schema_hash, and ready workflow/agent configs.')
+    .option('--connection <id>', 'PixelML connection ID (default: the project PixelML connection)')
+    .requiredOption('--model <id>', 'Tool ID from `af pixelml tools list`')
     .option('--project-id <id>', 'Project ID')
     .action(async (opts) => {
       const client = buildClient(program.opts());
+      const connectionId = await resolvePixelMLConnection(client, opts.connection);
       await run(async () => {
-        const result = await client.pixelmlTools.describe({ connectionId: opts.connection, projectId: opts.projectId, model: opts.model });
-        return { ...result, configure: pixelMLConfigureExample(result, opts.connection) };
+        const result = await client.pixelmlTools.describe({ connectionId, projectId: opts.projectId, model: opts.model });
+        return { ...result, configure: pixelMLConfigureExample(result, connectionId) };
+      });
+    });
+  pixelmlToolsCmd.command('try').description('Run one Gateway tool once using a new private scratch workflow. Returns its IDs for inspection and explicit cleanup. Charges your Gateway account.')
+    .option('--connection <id>', 'PixelML connection ID (default: the project PixelML connection)')
+    .requiredOption('--model <id>', 'Tool ID from `af pixelml tools list`')
+    .requiredOption('--params <json>', 'Tool parameters as a JSON object (inline or @file), matching `describe` input_schema')
+    .option('--project-id <id>', 'Project ID')
+    .option('--timeout <seconds>', 'Max seconds to wait for the job', '180')
+    .action(async (opts) => {
+      const timeoutMs = (parseOptionalInteger(opts.timeout, "--timeout", 1) ?? 180) * 1000;
+      const client = buildClient(program.opts());
+      const connectionId = await resolvePixelMLConnection(client, opts.connection);
+      const projectId = (opts.projectId as string | undefined) ?? resolveProjectId(program.opts().projectId);
+      if (!projectId) fail("missing_project", "`af pixelml tools try` needs a project.", "Pass --project-id or run `af bootstrap --json`.");
+      const params = loadJsonPayload(opts.params);
+      if (typeof params !== "object" || params === null || Array.isArray(params)) fail("invalid_option_value", "--params must be a JSON object.");
+      const name = `pixelml try · ${opts.model}`.slice(0, 120);
+      const payload = {
+        name,
+        description: "Scratch workflow created by `af pixelml tools try`. Safe to delete.",
+        project_id: projectId,
+        public_runnable: false,
+        input_schema: { type: "object", title: "Parameters", properties: { parameters: { type: "object", title: "Parameters" } }, required: ["parameters"] },
+        nodes: [{ name: "run_tool", title: "Run Tool", node_type_name: "pml_run_tool", connection: connectionId, input_config: { model: opts.model, parameters: "{{parameters}}" } }],
+        output_mapping: { result: "{{run_tool}}" },
+      };
+      await run(async () => {
+        const prepared = await preparePixelMLPayload(client, payload, 'workflow');
+        // A matching name does not establish ownership. A fresh workflow also
+        // prevents concurrent try calls from changing another job's config.
+        const workflowId = ((await client.workflows.create(prepared)) as { id: string }).id;
+        const queued = (await client.workflows.run({ workflow_id: workflowId, input: { parameters: params } })) as { id?: string };
+        const runId = queued.id;
+        if (!runId) throw new Error("Workflow run did not return an id.");
+        const deadline = Date.now() + timeoutMs;
+        while (Date.now() < deadline) {
+          await new Promise((resolve) => setTimeout(resolve, 3000));
+          let poll: Record<string, unknown>;
+          try {
+            poll = (await client.workflows.getRun(runId)) as Record<string, unknown>;
+          } catch (err) {
+            // The paid job already exists. Preserve its identity even when
+            // status cannot be read, so callers do not submit it a second time.
+            process.exitCode = 1;
+            return {
+              schema: ERROR_SCHEMA_VERSION,
+              code: "workflow_run_poll_failed",
+              message: err instanceof Error ? err.message : String(err),
+              hint: "The job may still be running. Do not start it again. " +
+                `Poll the existing run: af workflow run-status --run-id ${runId} --json`,
+              details: {
+                workflow_id: workflowId,
+                run_id: runId,
+                ...(err instanceof APIError ? {
+                  status_code: err.statusCode,
+                  request_id: err.requestId,
+                  payload: err.payload,
+                } : {}),
+              },
+            };
+          }
+          const status = poll["status"] as string | undefined;
+          if (status && ["success", "failed", "cancelled", "error"].includes(status)) {
+            if (status !== "success") process.exitCode = 2;
+            const nodes = ((poll["state"] as Record<string, unknown> | undefined)?.["nodes_state"] as Array<Record<string, unknown>> | undefined) ?? [];
+            const node = nodes.find((row) => row["node_name"] === "run_tool") ?? nodes[0];
+            return {
+              schema: "agenticflow.pixelml.try.v1", status, model: opts.model, workflow_id: workflowId, run_id: runId,
+              output: node?.["output"] ?? poll["output"] ?? null, error: node?.["error"] ?? poll["error"] ?? null,
+            };
+          }
+        }
+        process.exitCode = 2;
+        return {
+          schema: "agenticflow.pixelml.try.v1", status: "pending", model: opts.model, workflow_id: workflowId, run_id: runId,
+          note: "The Gateway job is still running on the server. Do not start it again: that can create another paid job. " +
+            `Poll: af workflow run-status --run-id ${runId} --json`,
+        };
       });
     });
 
@@ -6147,63 +6522,64 @@ export function createProgram(): Command {
         const response = await client.workforces.run(opts.workforceId, triggerBody, {
           workspaceId: opts.workspaceId,
         });
-        if (!response.ok) {
-          // PDCA 2026-04-14 confirmed the authenticated workforce-run path
-          // rejects API-key auth with 400 "Failed to retrieve user info for
-          // user_id: api_key:...". Detect and point users at the known-
-          // working fallback (publish + public run URL) instead of failing
-          // opaquely.
-          let bodyText = "";
-          try { bodyText = await response.text(); } catch { /* ignore */ }
-          const isApiKeyUserLookup =
-            response.status === 400 &&
-            /api_key:/i.test(bodyText) &&
-            /user info|user_id/i.test(bodyText);
-          if (isApiKeyUserLookup) {
-            fail(
-              "workforce_run_api_key_unsupported",
-              `Authenticated workforce run is not currently supported with API-key auth (backend 400 on user lookup). Body: ${bodyText.slice(0, 200)}`,
-              `Workaround: publish the workforce and call the public endpoint.\n` +
-                `  1. af workforce publish --workforce-id ${opts.workforceId} --json  # returns public_key\n` +
-                `  2. curl -X POST https://api.agenticflow.ai/v1/workforce/public/<public_key>/run -H 'Content-Type: application/json' -d '${JSON.stringify(triggerBody)}'\n` +
-                `  3. Poll: af workforce runs list --workforce-id ${opts.workforceId} --json`,
-              { status_code: response.status, body: bodyText.slice(0, 500) },
-            );
-          }
-          fail(
-            "request_failed",
-            `Workforce run failed with status ${response.status}`,
-            undefined,
-            { status_code: response.status, body: bodyText.slice(0, 500) },
-          );
-        }
         const reader = response.body?.getReader();
         if (!reader) {
           fail("request_failed", "No response body from workforce run.");
         }
         const decoder = new TextDecoder();
         let buffer = "";
+        let eventName = "";
+        let eventData: string[] = [];
+        const emitPayload = (payload: string, event = "") => {
+          if (!payload.trim() || payload.trim() === "[DONE]") return;
+          let parsed: unknown;
+          try { parsed = JSON.parse(payload); } catch { /* retain non-JSON event data */ }
+          const row = isRecordValue(parsed) ? parsed : undefined;
+          if (event === "error" || event === "failed" ||
+              ["failed", "error", "cancelled"].includes(String(row?.["status"])) ||
+              row?.["type"] === "error") process.exitCode = 2;
+          console.log(parsed === undefined ? payload : JSON.stringify(parsed));
+        };
+        const flushEvent = () => {
+          emitPayload(eventData.join("\n"), eventName);
+          eventName = "";
+          eventData = [];
+        };
+        const consumeLine = (raw: string) => {
+          const line = raw.replace(/\r$/, "");
+          if (!line) { flushEvent(); return; }
+          if (line.startsWith(":")) return;
+          if (line.startsWith("data:")) { eventData.push(line.slice(5).replace(/^ /, "")); return; }
+          if (line.startsWith("event:")) { eventName = line.slice(6).trim(); return; }
+          if (line.startsWith("id:") || line.startsWith("retry:")) return;
+          // Some server versions send bare NDJSON instead of SSE frames.
+          if (line.trim().startsWith("{") || line.trim().startsWith("[")) emitPayload(line);
+        };
         while (true) {
           const { value, done } = await reader.read();
           if (done) break;
           buffer += decoder.decode(value, { stream: true });
           const lines = buffer.split("\n");
           buffer = lines.pop() ?? "";
-          for (const line of lines) {
-            const trimmed = line.trim();
-            if (!trimmed || trimmed.startsWith(":")) continue;
-            // SSE "data: ..." or bare NDJSON; emit verbatim
-            const payload = trimmed.startsWith("data:") ? trimmed.slice(5).trim() : trimmed;
-            if (payload) console.log(payload);
-          }
+          for (const line of lines) consumeLine(line);
         }
-        if (buffer.trim()) console.log(buffer.trim());
+        buffer += decoder.decode();
+        if (buffer) consumeLine(buffer);
+        flushEvent();
       } catch (err) {
         const message = err instanceof Error ? err.message : String(err);
         if (err instanceof APIError) {
           const details: Record<string, unknown> = { status_code: err.statusCode };
           if (err.requestId) details["request_id"] = err.requestId;
           if (err.payload !== null && err.payload !== undefined) details["payload"] = err.payload;
+          // requestStream throws for HTTP errors before returning a Response.
+          const errorText = `${message} ${JSON.stringify(err.payload ?? "")}`;
+          if (err.statusCode === 400 && /api_key:/i.test(errorText) && /user info|user_id/i.test(errorText)) {
+            fail("workforce_run_api_key_unsupported",
+              "The backend rejected workforce execution with API-key authentication.",
+              "Run this workforce through the authenticated app, or ask the backend maintainer to enable API-key user lookup.",
+              details);
+          }
           fail("request_failed", message, undefined, details);
         }
         fail("request_failed", message);
@@ -6348,7 +6724,7 @@ export function createProgram(): Command {
         // a user can paste into curl / a browser / a demo slide.
         const publicKey = raw["public_key"] as string | undefined;
         if (!publicKey) return raw;
-        const apiBase = "https://api.agenticflow.ai";
+        const apiBase = client.sdk.baseUrl.replace(/\/+$/, "");
         const uiBase = "https://agenticflow.ai";
         return {
           ...raw,
@@ -6394,7 +6770,7 @@ export function createProgram(): Command {
     .option("--name <name>", "Workforce name (defaults to blueprint name)")
     .option("--workspace-id <id>", "Workspace ID (overrides env)")
     .option("--project-id <id>", "Project ID to use for agent creation (defaults to env / client config)")
-    .option("--model <model>", "Model to use for all agent slots (default: agenticflow/gemini-2.0-flash). Pass --include-optional-slots to fill every slot", "agenticflow/gemini-2.0-flash")
+    .option("--model <model>", "Model for agent slots (explicit blueprint slot models take precedence)", DEFAULT_MODEL)
     .option("--include-optional-slots", "Also create agents for slots marked optional in the blueprint")
     .option("--skeleton-only", "Create a skeleton (trigger + output + blueprint metadata) WITHOUT materializing agents. The v1.5 behavior; use when you plan to wire agents yourself")
     .option("--tool-workflow-id <id>", "Desk-topology blueprints only (e.g. autonomous-desk): attach a deployed workflow as the desk's deterministic execution route. The workflow MUST be public_runnable (af workflow update ... '{\"public_runnable\":true}'), or the run fails with 'Workflow is not public runnable'.")
@@ -6482,14 +6858,11 @@ export function createProgram(): Command {
       if (opts.dryRun && blueprint.agents.some((slot) => (slot.plugins ?? []).some((plugin) => (plugin.connectionCategory === "pixelml" || plugin.nodeTypeName === "pml_run_tool")))) {
         connectionsByCategory.pixelml = "<workspace-pixelml-connection>";
       }
-      if (!opts.dryRun && blueprint.agents.some((slot) => (slot.plugins ?? []).some((plugin) => plugin.connectionCategory))) {
-        try {
-          const connections = (await fullClient.connections.list({ workspaceId: opts.workspaceId })) as Array<{ id: string; category?: string }>;
-          for (const connection of connections) {
-            if (connection.category && !connectionsByCategory[connection.category]) connectionsByCategory[connection.category] = connection.id;
-          }
-        } catch {
-          // Missing connection errors are reported by the pure translator below.
+      if (!opts.dryRun && blueprint.agents.some((slot) => (slot.plugins ?? []).some((plugin) => plugin.connectionCategory || plugin.nodeTypeName === "pml_run_tool"))) {
+        const connections = await listAllConnections(fullClient, { workspaceId: opts.workspaceId, projectId });
+        for (const connection of connections) {
+          if (!connection.category || connectionsByCategory[connection.category]) continue;
+          connectionsByCategory[connection.category] = (pickConnection(connections, connection.category) ?? connection).id;
         }
       }
       const specs = blueprintToAgentSpecs(blueprint, {
@@ -6891,7 +7264,7 @@ export function createProgram(): Command {
 
       // 4. Deploy agents — match AF agents to blueprint slots
       const deployed: Array<{ slot: string; afAgent: string; pcAgent: string; role: string }> = [];
-      const afBaseUrl = DEFAULT_BASE_URL;
+      const afBaseUrl = resolveBaseUrl(program.opts());
       const afApiKey = resolveToken(program.opts());
       const usedAgentIds = new Set<string>();
 
@@ -7429,7 +7802,7 @@ export function createProgram(): Command {
       const afApiKey = resolveToken(program.opts());
       const gwConfig: GatewayConfig = {
         port: Number.parseInt(opts.port as string, 10),
-        afBaseUrl: DEFAULT_BASE_URL,
+        afBaseUrl: resolveBaseUrl(program.opts()),
         afApiKey: afApiKey ?? "",
         verbose: Boolean(opts.verbose),
       };
@@ -7501,7 +7874,7 @@ export function createProgram(): Command {
     .option("--verbose", "Verbose logging", false)
     .action(async (opts: Record<string, unknown>) => {
       const afApiKey = resolveToken(program.opts());
-      const afBaseUrl = DEFAULT_BASE_URL;
+      const afBaseUrl = resolveBaseUrl(program.opts());
       const gwConfig: GatewayConfig = {
         port: Number.parseInt(opts.port as string, 10),
         afBaseUrl,

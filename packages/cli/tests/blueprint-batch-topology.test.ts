@@ -26,8 +26,7 @@ describe("batch-research-desk blueprint", () => {
   it("planner is a pinned structured-output router with a targets[] schema", () => {
     const { specs } = specsAndIds();
     const planner = specs.find((s) => s.slotKey === "planner")!;
-    expect(planner.body["model"]).toBe("agenticflow/gpt-4o-mini");
-    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    expect(planner.body["model"]).toBe("agenticflow/gpt-5-nano");
     const rf = planner.body["response_format"] as Record<string, any>;
     expect(rf["schema"]["strict"]).toBe(true);
     expect(rf["schema"]["schema"]["additionalProperties"]).toBe(false);
@@ -82,7 +81,6 @@ describe("buildBatchGraph — loop-node contract", () => {
   it("uses loop_item / loop variables / loop_results templating correctly", () => {
     const { specs, ids } = specsAndIds();
     const g = buildBatchGraph(batch, specs, ids);
-    // eslint-disable-next-line @typescript-eslint/no-explicit-any
     const loop = g.nodes.find((n) => n.name === "batch_loop")!.input as any;
     expect(loop["loop_type"]).toBe("array");
     expect(loop["loop_arrays"][0]["variable_name"]).toBe("target");
@@ -91,11 +89,9 @@ describe("buildBatchGraph — loop-node contract", () => {
     );
     expect(loop["loop_output"]["briefs"]).toBe("{{nodes.target_researcher.output.last_message}}");
     expect(loop["variables"]["question"]).toContain("per_target_question");
-    // eslint-disable-next-line @typescript-eslint/no-explicit-any
     const researcherMsg = (g.nodes.find((n) => n.name === "target_researcher")!.input as any)["message"];
     expect(researcherMsg).toContain("{{loop_item.target}}");
     expect(researcherMsg).toContain("{{variables.question}}");
-    // eslint-disable-next-line @typescript-eslint/no-explicit-any
     const editorMsg = (g.nodes.find((n) => n.name === "agent_editor")!.input as any)["message"];
     expect(editorMsg).toContain("{{nodes.batch_loop.output.loop_results.briefs}}");
   });

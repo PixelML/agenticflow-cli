@@ -73,7 +73,7 @@ export function buildRequestSpec(
   const url = `${normalizedUrl}${normalizedPath}`;
 
   const headers = { ...extraHeaders };
-  if (token) {
+  if (token && !Object.keys(headers).some(key => key.toLowerCase() === "authorization")) {
     headers["Authorization"] = `Bearer ${token}`;
   }
 
