@@ -66,6 +66,9 @@ jobs:
       - name: Run tests
         run: npm test --workspace=packages/cli
 
+      - name: Test clean packaged CLI
+        run: bash scripts/check_packaged_cli.sh
+
       - name: Verify package README
         run: test -s packages/cli/README.md
 
@@ -89,7 +92,7 @@ jobs:
         run: |
           echo "## CLI v$VERSION staged — approval required" >> "$GITHUB_STEP_SUMMARY"
           echo "- @pixelml/agenticflow-cli@$VERSION is awaiting review; it is not published yet." >> "$GITHUB_STEP_SUMMARY"
-          echo "- Review it in npmjs.com → Staged Packages and approve with 2FA." >> "$GITHUB_STEP_SUMMARY"
+          echo "- Inspect with `npx -y npm@11.15.0 stage list`, then approve the stage ID with 2FA." >> "$GITHUB_STEP_SUMMARY"
           echo "- After approval, verify the npm version and create the GitHub Release for ${RELEASE_TAG}." >> "$GITHUB_STEP_SUMMARY"
 
   release-sdk:
@@ -131,6 +134,9 @@ jobs:
       - name: Run tests
         run: npm test --workspace=packages/sdk
 
+      - name: Test clean packaged CLI
+        run: bash scripts/check_packaged_cli.sh
+
       - name: Set package version
         working-directory: packages/sdk
         env:
@@ -151,5 +157,5 @@ jobs:
         run: |
           echo "## SDK v$VERSION staged — approval required" >> "$GITHUB_STEP_SUMMARY"
           echo "- @pixelml/agenticflow-sdk@$VERSION is awaiting review; it is not published yet." >> "$GITHUB_STEP_SUMMARY"
-          echo "- Review it in npmjs.com → Staged Packages and approve with 2FA." >> "$GITHUB_STEP_SUMMARY"
+          echo "- Inspect with `npx -y npm@11.15.0 stage list`, then approve the stage ID with 2FA." >> "$GITHUB_STEP_SUMMARY"
           echo "- After approval, verify the npm version and create the GitHub Release for ${RELEASE_TAG}." >> "$GITHUB_STEP_SUMMARY"
