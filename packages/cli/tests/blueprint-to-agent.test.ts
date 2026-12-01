@@ -56,6 +56,12 @@ describe("pluginSpecToConfig", () => {
     const config = pluginSpecToConfig(spec);
     expect(config.connection).toBeNull();
   });
+
+  it("retains an explicitly selected connection instead of substituting workspace discovery", () => {
+    const config = pluginSpecToConfig({ nodeTypeName: "pml_run_tool", connection: "explicit-pixelml" }, { pixelml: "discovered-pixelml" });
+    expect(config.connection).toBe("explicit-pixelml");
+    expect(pluginSpecToConfig({ nodeTypeName: "web_retrieval", connection: "explicit-provider" }).connection).toBe("explicit-provider");
+  });
 });
 
 describe("tier1BlueprintToAgentPayload", () => {
@@ -91,7 +97,7 @@ describe("tier1BlueprintToAgentPayload", () => {
 
     expect(result.body.name).toBe("My Agent");
     expect(result.body.project_id).toBe("proj-1");
-    expect(result.body.model).toBe("agenticflow/gpt-4o-mini");
+    expect(result.body.model).toBe("agenticflow/gpt-5-nano");
     expect(result.body.recursion_limit).toBe(100);
     expect(result.body.description).toBe("A test blueprint");
     expect(Array.isArray(result.body.plugins)).toBe(true);

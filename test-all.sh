@@ -1,12 +1,28 @@
 #!/bin/bash
 # AgenticFlow CLI — Full Feature Test Script
+# Legacy manual integration coverage. This script creates and deletes live
+# resources and requires Paperclip plus a running Gateway. It is never run by CI.
 # Runs all 40 test steps and writes report to /tmp/af-test-report.md
 
 set -o pipefail
-AF="node /Users/sean/WIP/Antigravity-Workspace/agenticflow-js-cli/packages/cli/dist/bin/agenticflow.js"
+ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+AF="node $ROOT_DIR/packages/cli/dist/bin/agenticflow.js"
 PASS=0
 FAIL=0
 RESULTS=""
+
+if [[ "${AF_RUN_LIVE_INTEGRATION:-0}" != "1" ]]; then
+  echo "Refusing to run live integration tests." >&2
+  echo "Use a disposable account and set AF_RUN_LIVE_INTEGRATION=1 explicitly." >&2
+  exit 2
+fi
+
+if [[ ! -f "$ROOT_DIR/packages/cli/dist/bin/agenticflow.js" ]]; then
+  echo "Built CLI not found. Run npm run build first." >&2
+  exit 2
+fi
+
+CLI_VERSION=$($AF --version)
 
 check() {
   local step="$1"
@@ -278,7 +294,7 @@ cat > /tmp/af-test-report.md << REPORT
 # AgenticFlow CLI Test Report
 
 **Date:** $(date)
-**CLI Version:** 1.0.6
+**CLI Version:** $CLI_VERSION
 **Total Tests:** $TOTAL
 **Passed:** $PASS
 **Failed:** $FAIL

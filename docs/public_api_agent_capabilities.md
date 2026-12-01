@@ -4,6 +4,10 @@ Snapshot date: 2026-02-21
 Repo: `agenticflow-cli`
 Source: `src/agenticflow_cli/public_ops_manifest.json` + `src/agenticflow_cli/openapi.json`
 
+> Historical capability snapshot. The current command surface and auth behavior
+> are defined by the root README and `af context --json`; use the TypeScript
+> implementation under `packages/` for source-of-truth behavior.
+
 ## Scope
 
 - Declared public API: MCP-first manifest contract used for operator-facing exposure.
@@ -56,19 +60,19 @@ Not supported for the MCP-first public contract:
 ## Commands to use in docs/smoke checks
 
 ```bash
-PYTHONPATH=. .venv/bin/python scripts/agenticflow_cli.py catalog export --public-only --json
-PYTHONPATH=. .venv/bin/python scripts/agenticflow_cli.py ops list --public-only | head -n 20
-PYTHONPATH=. .venv/bin/python scripts/agenticflow_cli.py workflow get --workflow-id wf_demo --dry-run
-PYTHONPATH=. .venv/bin/python scripts/agenticflow_cli.py workflow validate --body '{"nodes":[]}' --dry-run
-PYTHONPATH=. .venv/bin/python scripts/agenticflow_cli.py workflow run-status --workflow-run-id run_demo --dry-run
-PYTHONPATH=. .venv/bin/python scripts/agenticflow_cli.py node-types get --name webhook --dry-run
-PYTHONPATH=. .venv/bin/python scripts/agenticflow_cli.py agent get --agent-id ag_demo --dry-run
+af catalog export --public-only --json
+af ops list --public-only | head -n 20
+af workflow get --workflow-id wf_demo --dry-run
+af workflow validate --body '{"nodes":[]}' --dry-run
+af workflow run-status --workflow-run-id run_demo --dry-run
+af node-types get --name webhook --dry-run
+af agent get --agent-id ag_demo --dry-run
 ```
 
 Guardrail example for blocked-by-policy execution:
 
 ```bash
-PYTHONPATH=. .venv/bin/python scripts/agenticflow_cli.py workflow run --workflow-id wf_demo --input '{}' --dry-run
+af workflow run --workflow-id wf_demo --input '{}' --dry-run
 # → blocked-by-policy: workflow run is intentionally excluded from automated public execution coverage.
 ```
 
@@ -133,6 +137,6 @@ Endpoints:
 
 ## Suggested Product Contract for SDK/CLI
 
-- Supported auth: `AGENTICFLOW_PUBLIC_API_KEY` only.
+- Supported auth: `AGENTICFLOW_API_KEY` (legacy alias: `AGENTICFLOW_PUBLIC_API_KEY`).
 - Supported command surface: explicit `call`, `catalog`, `ops`, `workflow get/run-status/validate`, `agent get`, `agenticflow node-types list/get`, and `doctor`.
 - Blocked execution surface: authenticated stream/run/upload actions and public workspace-private lifecycle operations.

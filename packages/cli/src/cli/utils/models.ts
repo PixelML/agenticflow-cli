@@ -12,11 +12,13 @@
  * fail) so callers can still use brand-new models before the CLI is bumped.
  */
 
+/** Shared default for agent and workforce creation. */
+export const DEFAULT_MODEL = "agenticflow/gpt-5-nano";
+
 export const KNOWN_MODELS: ReadonlyArray<string> = [
   "agenticflow/gemma-4-31b-it",
   "agenticflow/gemma-4-26b-a4b-it",
-  "agenticflow/gemini-2.0-flash",
-  "agenticflow/gpt-4o-mini",
+  DEFAULT_MODEL,
   "agenticflow/deepseek-v3.2",
   "agenticflow/qwen-3.5-flash",
 ];
@@ -42,7 +44,7 @@ export function validateModel(model: unknown): ModelValidation {
     return {
       valid: false,
       known: false,
-      suggestion: `Model must be a non-empty string like "agenticflow/gemini-2.0-flash". Available: ${KNOWN_MODELS.join(", ")}`,
+      suggestion: `Model must be a non-empty string like "${DEFAULT_MODEL}". Available: ${KNOWN_MODELS.join(", ")}`,
     };
   }
   const trimmed = model.trim();

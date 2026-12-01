@@ -22,6 +22,7 @@
  */
 
 import type { CompanyBlueprint, AgentSlot } from "./company-blueprints.js";
+import { DEFAULT_MODEL } from "./utils/models.js";
 import type { WorkforceSchema } from "@pixelml/agenticflow-sdk";
 
 export interface WorkforceCreatePayload {
@@ -158,10 +159,7 @@ export function blueprintToAgentSpecs(
     connectionsByCategory?: Partial<Record<string, string>>;
   },
 ): AgentSpec[] {
-  // Default model choice for Tier 3: gpt-4o-mini matches Tier 1 (PDCA
-  // 2026-04-14 — gemini-2.0-flash refuses tool calls on "latest X" prompts,
-  // gpt-4o-mini routes to tools correctly even on 6+ plugin configs).
-  const model = options.model ?? "agenticflow/gpt-4o-mini";
+  const model = options.model ?? DEFAULT_MODEL;
   const slots = options.includeOptionalSlots
     ? blueprint.agents
     : blueprint.agents.filter((s) => !s.optional);
@@ -172,12 +170,12 @@ export function blueprintToAgentSpecs(
     // is created blank-tools and users attach tools via `af agent update`.
     const plugins = (slot.plugins ?? []).map((spec) => {
       let connection: string | null = null;
-      if (spec.connectionCategory === "pixelml") {
-        const resolved = spec.connection ?? options.connectionsByCategory?.pixelml;
+      if (spec.connectionCategory === "pixelml" || spec.nodeTypeName === "pml_run_tool") {
+        const resolved = spec.connection || options.connectionsByCategory?.pixelml;
         if (!resolved) {
           throw new Error(
             `Tier 3 blueprint slot "${slot.role}" needs pixelml connection for plugin "${spec.nodeTypeName}". ` +
-              `Run 'af connections list' and provide a pixelml connection before deploying.`,
+              `Run 'af pixelml status --json' for setup steps (API key at https://platform.pixelml.com, then add a PixelML connection in AgenticFlow).`,
           );
         }
         connection = resolved;

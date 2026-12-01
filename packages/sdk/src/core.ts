@@ -47,11 +47,11 @@ export class AgenticFlowSDK {
     this.defaultHeaders = { Accept: "application/json" };
 
     if (options.defaultHeaders) {
-      Object.assign(this.defaultHeaders, options.defaultHeaders);
+      this.defaultHeaders = mergeHeaders(this.defaultHeaders, options.defaultHeaders);
     }
 
     if (this.apiKey) {
-      this.defaultHeaders["Authorization"] = `Bearer ${this.apiKey}`;
+      this.defaultHeaders = mergeHeaders(this.defaultHeaders, { Authorization: `Bearer ${this.apiKey}` });
     }
   }
 
@@ -74,10 +74,7 @@ export class AgenticFlowSDK {
 
     const requestJson = options.json ?? options.body ?? undefined;
 
-    const mergedHeaders = { ...this.defaultHeaders };
-    if (options.headers) {
-      Object.assign(mergedHeaders, options.headers);
-    }
+    const mergedHeaders = mergeHeaders(this.defaultHeaders, options.headers ?? {});
 
     if (this.apiKey && !hasAuthorization(mergedHeaders)) {
       mergedHeaders["Authorization"] = `Bearer ${this.apiKey}`;
@@ -161,12 +158,7 @@ export class AgenticFlowSDK {
       timeout?: Timeout | null;
     } = {},
   ): Promise<Response> {
-    const mergedHeaders = { ...this.defaultHeaders };
-    // Override Accept for streaming
-    mergedHeaders["Accept"] = "text/plain";
-    if (options.headers) {
-      Object.assign(mergedHeaders, options.headers);
-    }
+    const mergedHeaders = mergeHeaders(mergeHeaders(this.defaultHeaders, { Accept: "text/plain" }), options.headers ?? {});
     if (this.apiKey && !hasAuthorization(mergedHeaders)) {
       mergedHeaders["Authorization"] = `Bearer ${this.apiKey}`;
     }
@@ -205,18 +197,34 @@ export class AgenticFlowSDK {
 
 // --- Helpers ---
 
+/** HTTP field names are case-insensitive; overrides must not send two tokens. */
+function mergeHeaders(defaults: Record<string, string>, overrides: Record<string, string>): Record<string, string> {
+  const headers = { ...defaults };
+  for (const [name, value] of Object.entries(overrides)) {
+    for (const existing of Object.keys(headers)) {
+      if (existing.toLowerCase() === name.toLowerCase()) delete headers[existing];
+    }
+    headers[name] = value;
+  }
+  return headers;
+}
+
 function hasAuthorization(headers: Record<string, string>): boolean {
   return Object.keys(headers).some((k) => k.toLowerCase() === "authorization");
 }
 
 function resolveApiKey(apiKey?: string | null): string | null {
   if (apiKey && apiKey.trim()) return apiKey;
-  return process.env[AGENTICFLOW_API_KEY] ?? null;
+  const fromEnv = process.env[AGENTICFLOW_API_KEY];
+  return fromEnv && fromEnv.trim() ? fromEnv : null;
 }
 
 function resolveEnvValue(value?: string | null, envKey?: string): string | null {
   if (value && value.trim()) return value;
-  if (envKey) return process.env[envKey] ?? null;
+  if (envKey) {
+    const fromEnv = process.env[envKey];
+    if (fromEnv && fromEnv.trim()) return fromEnv;
+  }
   return null;
 }
 

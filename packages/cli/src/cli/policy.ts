@@ -195,21 +195,40 @@ export function writeAuditEntry(options: {
 // --- Internal helpers ---
 
 function coercePolicyPayload(payload: Record<string, unknown>): PolicyConfig {
+  if (payload == null || typeof payload !== "object" || Array.isArray(payload)) {
+    throw new PolicyConfigError("invalid_policy", "Policy file must contain a JSON object.");
+  }
+  if (payload["version"] != null && payload["version"] !== 1) {
+    throw new PolicyConfigError(
+      "invalid_policy",
+      `Unsupported policy version: ${String(payload["version"])}. Expected version 1.`,
+    );
+  }
   return {
     spendCeiling: coerceSpendValue(payload["spend_ceiling"]),
-    allowlist: coerceOperations(payload["allowlist"]),
-    blocklist: coerceOperations(payload["blocklist"]),
+    allowlist: coerceOperations(payload["allowlist"], "allowlist"),
+    blocklist: coerceOperations(payload["blocklist"], "blocklist"),
   };
 }
 
 function coerceSpendValue(value: unknown): number | null {
   if (value == null) return null;
-  const num = Number(value);
-  if (isNaN(num)) return null;
-  return num;
+  if (typeof value !== "number" || !Number.isFinite(value) || value < 0) {
+    throw new PolicyConfigError(
+      "invalid_policy",
+      "Policy spend_ceiling must be a non-negative number or null.",
+    );
+  }
+  return value;
 }
 
-function coerceOperations(value: unknown): string[] {
-  if (!Array.isArray(value)) return [];
-  return value.filter((item): item is string => typeof item === "string");
+function coerceOperations(value: unknown, field: string): string[] {
+  if (value == null) return [];
+  if (!Array.isArray(value) || value.some((item) => typeof item !== "string" || item.length === 0)) {
+    throw new PolicyConfigError(
+      "invalid_policy",
+      `Policy ${field} must be an array of non-empty operation IDs.`,
+    );
+  }
+  return [...new Set(value)];
 }

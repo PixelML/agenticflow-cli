@@ -1,71 +1,31 @@
-# AgenticFlow SDK Delegation Plan
+# AgenticFlow SDK Development Plan
 
-Date: 2026-02-19  
-Repo: `agenticflow-cli`
+Status: implemented in the TypeScript SDK at `packages/sdk/`.
 
-## Objective
+Earlier revisions of this file described a Python SDK under `src/agenticflow_sdk/`.
+That source tree is not part of this repository. The current SDK is distributed
+as `@pixelml/agenticflow-sdk` and is built and tested in the Node workspace.
 
-Create a standalone SDK layer so developers can build programmatically on top of AgenticFlow without shelling out to the CLI.
+## Current architecture
 
-## Scope
+- `packages/sdk/src/core.ts` contains the typed HTTP client, auth resolution,
+  base URL normalization and structured error handling.
+- `packages/sdk/src/resources/` contains the resource clients for agents,
+  workflows, connections, node types, workforces, marketplace, uploads, threads,
+  knowledge, databases, MCP clients and triggers.
+- `packages/sdk/tests/` contains deterministic tests. External HTTP calls are
+  mocked at the request boundary.
+- `docs/sdk.md` and `packages/sdk/README.md` contain installation and usage
+  examples.
 
-- Python SDK package under `src/agenticflow_sdk/`
-- High-level resources:
-  - workflows
-  - agents
-  - node types
-  - connections
-- Minimal, deterministic unit tests under `tests/unit/sdk/`
-- Documentation with examples in `docs/sdk.md` and README updates
+## Quality gates
 
-## Lanes
+```bash
+npm run check
+bash scripts/release_readiness.sh --skip-install
+```
 
-### Lane 1: SDK Core
-- Files:
-  - `src/agenticflow_sdk/__init__.py`
-  - `src/agenticflow_sdk/core.py`
-  - `src/agenticflow_sdk/http.py`
-  - `src/agenticflow_sdk/exceptions.py`
-  - `src/agenticflow_sdk/types.py`
-- Deliver:
-  - base client configuration and request executor
-  - API key auth behavior
-  - error mapping and response normalization
+## Release
 
-### Lane 2: Resource Clients
-- Files:
-  - `src/agenticflow_sdk/resources/workflows.py`
-  - `src/agenticflow_sdk/resources/agents.py`
-  - `src/agenticflow_sdk/resources/node_types.py`
-  - `src/agenticflow_sdk/resources/connections.py`
-  - `src/agenticflow_sdk/client.py`
-- Deliver:
-  - typed high-level methods for key public capabilities
-  - generic fallback method for direct operation call
-
-### Lane 3: Unit Tests
-- Files:
-  - `tests/unit/sdk/test_core.py`
-  - `tests/unit/sdk/test_resources.py`
-  - `tests/unit/sdk/test_errors.py`
-- Deliver:
-  - deterministic tests with mocked network calls
-  - coverage for auth headers, error cases, and request routing
-
-### Lane 4: Docs + Integration
-- Files:
-  - `docs/sdk.md`
-  - `README.md`
-  - `pyproject.toml` (package include/export alignment if needed)
-  - `.github/workflows/ci.yaml` (ensure SDK tests are in CI)
-- Deliver:
-  - install/use examples for SDK
-  - CI command updated to include SDK tests
-
-## Acceptance
-
-1. SDK import works:
-   - `from agenticflow_sdk import AgenticFlowSDK`
-2. Tests pass:
-   - `pytest -q tests/unit`
-3. README and docs contain working examples for SDK usage.
+Use `sdk-vX.Y.Z` tags and follow `docs/release.md`. The SDK must be staged and
+approved on npm before a dependent CLI version is released.

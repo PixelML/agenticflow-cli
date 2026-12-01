@@ -522,6 +522,13 @@ export async function mergeImportCompany(
         );
       }
       const payload = { ...entry, project_id: projectId } as Record<string, unknown>;
+      const issues = validateAgentCreatePayload(payload);
+      if (issues.length > 0) {
+        throw new CompanyIOError(
+          `Validation failed for agent "${entry.name}": ${JSON.stringify(issues)}`,
+          "validation_failed",
+        );
+      }
       await client.agents.create(payload);
       agents.push({ name: entry.name, status: "new", changed_fields: [], resolution: "created" });
     } else if (status === "in_sync") {
@@ -538,6 +545,13 @@ export async function mergeImportCompany(
           );
         }
         const payload = { ...(entry as unknown as Record<string, unknown>) };
+        const issues = validateAgentUpdatePayload(payload);
+        if (issues.length > 0) {
+          throw new CompanyIOError(
+            `Validation failed for agent "${entry.name}": ${JSON.stringify(issues)}`,
+            "validation_failed",
+          );
+        }
         await client.agents.update(id, payload);
         agents.push({ name: entry.name, status: "modified", changed_fields: changed, resolution: "updated" });
       } else {

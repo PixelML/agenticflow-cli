@@ -7,8 +7,7 @@ describe("KNOWN_MODELS", () => {
   });
 
   it("contains expected models", () => {
-    expect(KNOWN_MODELS).toContain("agenticflow/gpt-4o-mini");
-    expect(KNOWN_MODELS).toContain("agenticflow/gemini-2.0-flash");
+    expect(KNOWN_MODELS).toContain("agenticflow/gpt-5-nano");
     expect(KNOWN_MODELS).toContain("agenticflow/gemma-4-31b-it");
   });
 
@@ -25,6 +24,10 @@ describe("validateModel", () => {
     expect(r.valid).toBe(true);
     expect(r.known).toBe(true);
     expect(r.suggestion).toBeUndefined();
+  });
+
+  it.each(["agenticflow/gpt-4o-mini", "agenticflow/gemini-2.0-flash"])("does not advertise retired model %s as currently known", (model) => {
+    expect(validateModel(model)).toMatchObject({ valid: true, known: false });
   });
 
   it("accepts every shipped model", () => {
@@ -90,15 +93,15 @@ describe("validateModel", () => {
   });
 
   it("trims whitespace before validating", () => {
-    const r = validateModel("  agenticflow/gemini-2.0-flash  ");
+    const r = validateModel("  agenticflow/gpt-5-nano  ");
     expect(r.valid).toBe(true);
     expect(r.known).toBe(true);
   });
 
   it("suggestion includes known models list", () => {
     const r = validateModel("bad-model");
-    expect(r.suggestion).toContain("agenticflow/gemini-2.0-flash");
-    expect(r.suggestion).toContain("agenticflow/gpt-4o-mini");
+    expect(r.suggestion).toContain("agenticflow/gpt-5-nano");
+    expect(r.suggestion).not.toContain("agenticflow/gpt-4o-mini");
   });
 
   it("suggestion for non-string includes format example", () => {

@@ -510,7 +510,7 @@ describe("mergeImportCompany", () => {
       _source: { workspace_id: "ws-src", timestamp: "2026-04-07T12:00:00.000Z", cli_version: "1.5.0" },
       agents: [
         { name: "Alpha", model: "gpt-4-new" }, // modified vs live
-        { name: "Beta", model: "claude-opus-4-6" },  // new agent
+        { name: "Beta", model: "claude-opus-4-6", tools: [] },  // new agent
       ],
     };
     const { client, created, updated } = makeMergeClient([ALPHA_LIVE_MODIFIED]);
@@ -565,7 +565,7 @@ describe("mergeImportCompany", () => {
       _source: { workspace_id: "ws-src", timestamp: "2026-04-07T12:00:00.000Z", cli_version: "1.5.0" },
       agents: [
         { name: "Alpha", model: "gpt-4-new" },  // modified (live has gpt-4)
-        { name: "Beta", model: "claude-opus-4-6" },   // new
+        { name: "Beta", model: "claude-opus-4-6", tools: [] },   // new
         {                                              // in_sync
           name: "Gamma",
           model: "gpt-4",
@@ -604,5 +604,27 @@ describe("mergeImportCompany", () => {
     expect(agentsByResolution["updated"]).toBe(result.summary.updated);
     expect(agentsByResolution["no_change"]).toBe(result.summary.no_change);
     expect(agentsByResolution["remote_only"]).toBe(result.summary.remote_only);
+  });
+
+  it("rejects an invalid create payload before calling the API", async () => {
+    const invalid: CompanyExportSchema = {
+      ...ALPHA_EXPORT,
+      agents: [{ name: "Invalid", tools: "not-an-array" as unknown as unknown[] }],
+    };
+    const { client, created } = makeMergeClient([]);
+    await expect(mergeImportCompany(client, invalid, { strategy: "local" }))
+      .rejects.toMatchObject({ code: "validation_failed" });
+    expect(created).toHaveLength(0);
+  });
+
+  it("rejects an invalid update payload before calling the API", async () => {
+    const invalid: CompanyExportSchema = {
+      ...ALPHA_EXPORT,
+      agents: [{ ...ALPHA_EXPORT.agents[0]!, visibility: "everyone" }],
+    };
+    const { client, updated } = makeMergeClient([ALPHA_LIVE_MODIFIED]);
+    await expect(mergeImportCompany(client, invalid, { strategy: "local" }))
+      .rejects.toMatchObject({ code: "validation_failed" });
+    expect(updated).toHaveLength(0);
   });
 });

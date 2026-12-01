@@ -43,7 +43,7 @@ export class DeterministicHTTPClient {
     let body: string | undefined;
     if (options.json !== undefined && options.json !== null) {
       body = JSON.stringify(options.json);
-      if (!effectiveHeaders["content-type"]) {
+      if (!Object.keys(effectiveHeaders).some(key => key.toLowerCase() === "content-type")) {
         effectiveHeaders["content-type"] = "application/json";
       }
     } else if (typeof options.data === "string") {
@@ -60,8 +60,9 @@ export class DeterministicHTTPClient {
         body,
         signal: controller.signal,
       });
-      return response;
+      return withBodyDeadline(response, controller, timer);
     } catch (err: unknown) {
+      clearTimeout(timer);
       if (err instanceof DOMException && err.name === "AbortError") {
         throw new RequestTimeoutError("Request timed out.", { cause: err });
       }
@@ -69,8 +70,6 @@ export class DeterministicHTTPClient {
       throw new NetworkError(`Network request failed for ${url}: ${message}`, {
         cause: err instanceof Error ? err : undefined,
       });
-    } finally {
-      clearTimeout(timer);
     }
   }
 
@@ -108,7 +107,7 @@ export class DeterministicHTTPClient {
     let body: string | undefined;
     if (options.json !== undefined && options.json !== null) {
       body = JSON.stringify(options.json);
-      if (!effectiveHeaders["content-type"]) {
+      if (!Object.keys(effectiveHeaders).some(key => key.toLowerCase() === "content-type")) {
         effectiveHeaders["content-type"] = "application/json";
       }
     }
@@ -123,11 +122,7 @@ export class DeterministicHTTPClient {
         body,
         signal: controller.signal,
       });
-      // Note: we do NOT clearTimeout here — we keep the abort controller alive
-      // so streaming can be aborted if it exceeds the timeout.
-      // However, for streaming we typically want a longer timeout.
-      clearTimeout(timer);
-      return response;
+      return withBodyDeadline(response, controller, timer);
     } catch (err: unknown) {
       clearTimeout(timer);
       if (err instanceof DOMException && err.name === "AbortError") {
@@ -139,6 +134,64 @@ export class DeterministicHTTPClient {
       });
     }
   }
+}
+
+/** Retain the deadline until the body completes, errors, or is cancelled. */
+function withBodyDeadline(response: Response, controller: AbortController, timer: ReturnType<typeof setTimeout>): Response {
+  if (!response.body) {
+    clearTimeout(timer);
+    return response;
+  }
+  const reader = response.body.getReader();
+  let onAbort: () => void;
+  const cleanup = () => {
+    clearTimeout(timer);
+    controller.signal.removeEventListener("abort", onAbort);
+  };
+  const body = new ReadableStream<Uint8Array>({
+    start(stream) {
+      onAbort = () => {
+        cleanup();
+        stream.error(new RequestTimeoutError("Request timed out while reading the response body."));
+        void reader.cancel().catch(() => {});
+      };
+      controller.signal.addEventListener("abort", onAbort, { once: true });
+      if (controller.signal.aborted) onAbort();
+    },
+    async pull(stream) {
+      try {
+        const { done, value } = await reader.read();
+        if (controller.signal.aborted) return;
+        if (done) {
+          cleanup();
+          stream.close();
+          reader.releaseLock();
+        } else {
+          stream.enqueue(value);
+        }
+      } catch (error) {
+        cleanup();
+        stream.error(controller.signal.aborted
+          ? new RequestTimeoutError("Request timed out while reading the response body.")
+          : error);
+      }
+    },
+    async cancel(reason) {
+      cleanup();
+      await reader.cancel(reason);
+    },
+  });
+  const wrapped = new Response(body, {
+    status: response.status, statusText: response.statusText, headers: response.headers,
+  });
+  // Response's constructor cannot set network metadata. Preserve it for SDK
+  // diagnostics while exposing the deadline-aware body as a native Response.
+  Object.defineProperties(wrapped, {
+    url: { value: response.url },
+    redirected: { value: response.redirected },
+    type: { value: response.type },
+  });
+  return wrapped;
 }
 
 function normalizeHeaders(

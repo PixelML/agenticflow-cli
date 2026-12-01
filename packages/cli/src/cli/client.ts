@@ -54,8 +54,14 @@ export function loadJsonPayload(raw: string): unknown {
 export function resolveApiKey(
   explicitKey?: string | null,
 ): string | null {
-  if (explicitKey) return explicitKey;
-  return process.env["AGENTICFLOW_PUBLIC_API_KEY"] ?? null;
+  if (explicitKey && explicitKey.trim()) return explicitKey;
+  // An exported-but-empty variable must not block the legacy alias or yield
+  // an empty bearer token, which would be sent as an unauthenticated request.
+  for (const name of ["AGENTICFLOW_API_KEY", "AGENTICFLOW_PUBLIC_API_KEY"]) {
+    const value = process.env[name];
+    if (value && value.trim()) return value;
+  }
+  return null;
 }
 
 export function buildRequestSpec(
@@ -73,7 +79,7 @@ export function buildRequestSpec(
   const url = `${normalizedUrl}${normalizedPath}`;
 
   const headers = { ...extraHeaders };
-  if (token) {
+  if (token && !Object.keys(headers).some(key => key.toLowerCase() === "authorization")) {
     headers["Authorization"] = `Bearer ${token}`;
   }
 

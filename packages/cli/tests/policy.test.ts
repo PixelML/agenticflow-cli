@@ -1,6 +1,6 @@
 import { describe, it, expect, beforeEach, afterEach } from "vitest";
 import { tmpdir } from "node:os";
-import { mkdtempSync, rmSync, readFileSync, existsSync } from "node:fs";
+import { mkdtempSync, rmSync, readFileSync, writeFileSync, existsSync } from "node:fs";
 import { join } from "node:path";
 import {
   loadPolicy,
@@ -58,6 +58,19 @@ describe("CLI Policy", () => {
       expect(policy.spendCeiling).toBe(5.0);
       expect(policy.allowlist).toEqual(["op_a"]);
       expect(policy.blocklist).toEqual(["op_b"]);
+    });
+
+    it.each([
+      ["a non-object", JSON.stringify([])],
+      ["an unknown version", JSON.stringify({ version: 2 })],
+      ["a string spend ceiling", JSON.stringify({ spend_ceiling: "5" })],
+      ["a negative spend ceiling", JSON.stringify({ spend_ceiling: -1 })],
+      ["a non-array blocklist", JSON.stringify({ blocklist: "op_b" })],
+      ["non-string allowlist entries", JSON.stringify({ allowlist: ["op_a", 42] })],
+    ])("fails closed for %s", (_label, contents) => {
+      const filePath = join(tempDir, "policy.json");
+      writeFileSync(filePath, contents, "utf-8");
+      expect(() => loadPolicy({ policyFile: filePath })).toThrow(/policy/i);
     });
   });
 

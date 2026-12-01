@@ -25,7 +25,9 @@
  */
 
 import type { WorkflowInputConfig } from "./ai-node-config.js";
+import { DEFAULT_MODEL } from "./utils/models.js";
 import { AI_DECISION_BLUEPRINTS } from "./ai-decision-blueprints.js";
+import { GATEWAY_BLUEPRINTS } from "./gateway-blueprints.js";
 
 export interface AgentPluginSpec {
   /** Node type name (e.g. "web_search", "agenticflow_generate_image"). */
@@ -79,7 +81,7 @@ export interface AgentSlot {
   /**
    * Pin this slot to a specific model regardless of the user's `--model`.
    * Use for JSON-router slots: structured-output-native models
-   * (gpt-4o-mini class) parse strict schemas reliably AND surface real
+   * (the current native default) parse strict schemas reliably AND surface real
    * provider errors when a schema is wrong; routing decisions don't need a
    * frontier model.
    */
@@ -226,6 +228,7 @@ export function blueprintComplexity(b: CompanyBlueprint): 0 | 1 | 2 | 3 | 4 | 5 
 
 export const BLUEPRINTS: Record<string, CompanyBlueprint> = {
   ...AI_DECISION_BLUEPRINTS,
+  ...GATEWAY_BLUEPRINTS,
   // ═══════════════════════════════════════════════════════════════════════
   // RUNGS 0-2 — Workflow blueprints (deterministic, node-chained)
   // Require an LLM-provider connection in the workspace (straico, openai,
@@ -21977,7 +21980,7 @@ Return:
       { name: "mailbox_policy", title: "Mailbox policy", description: "Risk scoring and response policy.", required: true, defaultValue: "Score phishing risk using sender mismatch, urgency, credential/payment language, suspicious links, and attachments. Treat URL reputation as unknown unless supplied; call links suspicious, not malicious. Draft quarantine, user warning, and SOC alert text for review only. Do not claim VirusTotal lookup, quarantine, user warning email, Slack alert, Google Sheets write, allow/flag action, or external action occurred.", uiMetadata: { type: "long_text" } },
     ] },
     workflowNodes: [
-      { name: "extract_email_indicators", nodeType: "run_javascript", title: "Extract email indicators", description: "Extract URLs, sender, subject, and attachment mentions.", inputConfig: { input: { email_text: "{{email_text}}" }, code: `function execute(args) {
+      { name: "extract_email_indicators", nodeType: "run_javascript", title: "Extract email indicators", description: "Extract URLs, sender, subject, and attachment mentions.", inputConfig: { input: { email_text: "{{email_text}}" }, code: String.raw`function execute(args) {
 const text = String(args.input.email_text || "");
 const urls = text.match(/https?:\/\/[^\s)]+/g) || [];
 const sender = (text.match(/From:\s*([^\n]+)/i) || [,"unknown"])[1].trim();
@@ -22365,7 +22368,7 @@ Return:
       { name: "digest_policy", title: "Digest policy", description: "Review analysis policy.", required: true, defaultValue: "Summarize sentiment, top themes, urgent issues, product recommendations, and Slack-style alert text for review only. Do not claim Google Play fetch, Pinecone vector write/search, Slack alert, or external action occurred.", uiMetadata: { type: "long_text" } },
     ] },
     workflowNodes: [
-      { name: "split_reviews", nodeType: "run_javascript", title: "Split reviews", description: "Split review batch into review entries.", inputConfig: { input: { review_batch: "{{review_batch}}" }, code: `function execute(args) {
+      { name: "split_reviews", nodeType: "run_javascript", title: "Split reviews", description: "Split review batch into review entries.", inputConfig: { input: { review_batch: "{{review_batch}}" }, code: String.raw`function execute(args) {
 const reviews = String(args.input.review_batch || "").split("---").map((item) => item.trim()).filter(Boolean).map((text, index) => {
   const rating = Number((text.match(/(\d)\s*stars?/i) || [0, 0])[1]);
   return { id: index + 1, rating, text };
@@ -26162,7 +26165,7 @@ let content = String(args.input.packet || "");
 content = content.replace(/\\s*<img[^>]*>\\s*/gi, "");
 content = content.replace(/Logo should be hosted[^\\n]*/gi, "If an approved logo URL is provided later, add it as an absolute HTTPS image.");
 content = content.replace(/Validate that the logo image URL is accessible and uses absolute path\\./gi, "If a logo URL is later added, verify it is accessible and HTTPS.");
-content = content.replace(/https:\\/\\/img\\.icons8\\.com\\/[^\\s\"')]+/g, "");
+content = content.replace(/https:\\/\\/img\\.icons8\\.com\\/[^\\s"')]+/g, "");
 return { content };
 }` } },
     ],
@@ -27940,7 +27943,7 @@ PAGE CONTENT:
           "Decomposes the mission into a structured plan and picks the execution route. Its JSON `route` field drives the desk's condition gate.",
         plugins: [],
         // Routers must be structured-output-native and cheap — see AgentSlot.modelOverride doc.
-        modelOverride: "agenticflow/gpt-4o-mini",
+        modelOverride: DEFAULT_MODEL,
         systemPromptOverride: [
           "You are the planning brain of an autonomous research desk. Given any mission from the user, decompose it and decide the execution route.",
           "",
@@ -28009,7 +28012,7 @@ PAGE CONTENT:
         description:
           "Adversarial QA gate. Scores the draft against the mission plan; its JSON `approved` field drives the desk's revise-or-ship gate.",
         plugins: [],
-        modelOverride: "agenticflow/gpt-4o-mini",
+        modelOverride: DEFAULT_MODEL,
         systemPromptOverride: [
           "You are an adversarial reviewer on an autonomous research desk. You receive a mission plan and a draft research result. Try to find real flaws: unanswered research questions, unsupported claims, missing risks, stale or thin evidence, advice-like language that should be observational. Approve only work you would forward to an executive. Score 1-10; approved=true only when score >= 7. Always give concrete, actionable feedback — the reviser will apply it verbatim.",
         ].join("\n"),
@@ -28065,7 +28068,7 @@ PAGE CONTENT:
         description:
           "Splits a multi-target mission into discrete targets and one shared per-target research question. Its structured `targets[]` array feeds the loop node.",
         plugins: [],
-        modelOverride: "agenticflow/gpt-4o-mini",
+        modelOverride: DEFAULT_MODEL,
         systemPromptOverride: [
           "You are the planning brain of a batch research desk. The user's mission covers MULTIPLE targets (companies, tickers, products, prospects, competitors...).",
           "",

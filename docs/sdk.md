@@ -1,42 +1,57 @@
-# AgenticFlow Python SDK
+# AgenticFlow TypeScript SDK
 
-The Python SDK is distributed in the same package as the CLI and is importable as `agenticflow_sdk`.
+`@pixelml/agenticflow-sdk` is the typed JavaScript/TypeScript client for the
+AgenticFlow API. It is a separate npm package from the CLI.
 
 ## Install
 
 ```bash
-pip install agenticflow-cli
+npm install @pixelml/agenticflow-sdk
 ```
+
+Node.js 18 or newer is required.
 
 ## Quick start
 
-```python
-from agenticflow_sdk import AgenticFlowSDK
+```typescript
+import { createClient } from "@pixelml/agenticflow-sdk";
 
-sdk = AgenticFlowSDK(api_key="AGENTICFLOW_PUBLIC_API_KEY")
+const client = createClient({
+  apiKey: process.env.AGENTICFLOW_API_KEY,
+  workspaceId: process.env.AGENTICFLOW_WORKSPACE_ID,
+  projectId: process.env.AGENTICFLOW_PROJECT_ID,
+  baseUrl: process.env.AGENTICFLOW_BASE_URL,
+});
 
-health = sdk.call("public.health.get")
-workflow = sdk.workflows.get(workflow_id="wf_public_id")
-agent = sdk.agents.get(agent_id="agent-id")
-node_types = sdk.node_types.list()
+const agents = await client.agents.list();
+const workflow = await client.workflows.get("workflow-id");
 ```
 
-## Auth
+If `apiKey` is omitted, the SDK reads `AGENTICFLOW_API_KEY`. Pass an explicit key
+for CLI configuration precedence or multi-tenant processes.
 
-```python
-from os import getenv
+## Resources
 
-sdk = AgenticFlowSDK(
-    api_key=getenv("AGENTICFLOW_PUBLIC_API_KEY")
-)
+The client exposes typed resource objects for agents, workflows, connections,
+node types, PixelML tools, uploads, agent threads, knowledge, databases, MCP
+clients, triggers, workforces, marketplace packages and templates. Resource
+methods return the parsed response data.
+
+For endpoints without a typed helper, use the low-level client:
+
+```typescript
+const response = await client.sdk.get("/v1/health");
+const result = await client.sdk.post("/v1/custom", {
+  json: { key: "value" },
+});
 ```
 
-`AGENTICFLOW_PUBLIC_API_KEY` is the same environment variable used by the CLI.
+## Errors and timeouts
 
-## Running a direct operation
+Non-2xx responses throw structured SDK errors such as `AuthenticationError`,
+`NotFoundError`, `RateLimitError` and `ServerError`. Configure request deadlines
+with `timeout` on `createClient` and inspect the error's status, payload and
+request ID when available.
 
-```python
-result = sdk.call("public.health.get")
-```
-
-Use direct operation calls for endpoints that are not exposed by the typed resource objects yet.
+The full package reference and streaming examples are in
+`packages/sdk/README.md`.

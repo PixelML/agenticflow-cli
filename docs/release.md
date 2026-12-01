@@ -1,67 +1,88 @@
 # Release Guide
 
-## Preflight Gate (required)
+The repository publishes two npm packages:
 
-Run before creating tags:
+- `@pixelml/agenticflow-sdk`
+- `@pixelml/agenticflow-cli`
+
+All package work happens in the Node workspace. There is no Python or PyPI
+release path in this repository.
+
+## Preflight
+
+Run the release gate from a clean worktree before creating a release tag:
 
 ```bash
 bash scripts/release_readiness.sh
 ```
 
-Optional live coverage check for public manifest scope (requires API key env):
+The gate performs `npm ci`, lint, TypeScript builds, both Vitest suites, a
+production dependency audit, built CLI help and offline dry-run checks. Use
+`--skip-install` when dependencies were already reinstalled from the lockfile.
+
+An authenticated public-API check is optional:
 
 ```bash
-bash scripts/release_readiness.sh --live-ops-gate --env-file /path/to/.env
+bash scripts/release_readiness.sh --skip-install --live-gate --env-file /path/to/.env
 ```
 
-CI automation:
-- `release-python` and `release-node` workflows run the same live gate when `AGENTICFLOW_PUBLIC_API_KEY` secret is set.
-- Optional `AGENTICFLOW_BASE_URL` secret can override the default API base URL.
+The env file is parsed as data and is never sourced as shell code. Ambient
+environment values take precedence. The live gate requires
+`AGENTICFLOW_API_KEY` and runs `doctor --strict`.
 
-## Python (PyPI + GitHub Release)
+## Versioning
 
-1. Bump `pyproject.toml` version.
-2. Create tag:
-   - `git tag py-vX.Y.Z`
-   - `git push origin py-vX.Y.Z`
-3. Workflow: `.github/workflows/release-python.yaml`
+Release tags must match `cli-vX.Y.Z` or `sdk-vX.Y.Z` and contain a valid SemVer
+version after the prefix. The workflow rejects malformed tags before invoking
+npm.
 
-## SDK and CLI (npm staging, then approval)
+If a CLI release depends on a new SDK version, stage and approve the SDK first,
+then update the CLI's exact SDK dependency and stage the CLI.
 
-1. Create and push `sdk-vX.Y.Z` for `@pixelml/agenticflow-sdk`, or `cli-vX.Y.Z`
-   for `@pixelml/agenticflow-cli`.
-2. `.github/workflows/release-node.yaml` builds and tests the selected package,
-   sets its version from the tag, then runs `npm stage publish` with npm 11.15.0.
-   The repository's `NPM_TOKEN` secret must have permission to stage that package.
-3. Review the package in npmjs.com → **Staged Packages**, then approve with 2FA.
-   A green staging workflow means the package is awaiting approval, not live.
-4. Verify the exact version is available before creating its GitHub Release:
+## SDK or CLI release
+
+1. Merge the release-ready change to the default branch.
+2. Create and push the matching tag:
+
+   ```bash
+   git tag sdk-v1.7.0
+   git push origin sdk-v1.7.0
+   ```
+
+   Use `cli-vX.Y.Z` for the CLI.
+3. `.github/workflows/release-node.yaml` checks out the tag, installs from the
+   lockfile, builds and tests the selected workspace, sets the package version,
+   and stages the package with npm 11.15.0.
+4. Review the staged package in npmjs.com → **Staged Packages** and approve it
+   with 2FA. A green workflow means the package is staged, not published.
+5. Verify the exact npm version:
 
    ```bash
    npm view @pixelml/agenticflow-sdk@1.7.0 version
+   npm view @pixelml/agenticflow-cli@1.12.0 version
+   ```
+
+6. Create the GitHub Release only after npm shows the approved version:
+
+   ```bash
    gh release create sdk-v1.7.0 --repo PixelML/agenticflow-cli --verify-tag --generate-notes
    ```
 
-   Substitute the CLI package and tag for CLI releases. Approve the SDK version
-   required by a CLI release before releasing that CLI version.
+Substitute the CLI package and tag for CLI releases.
 
-### Retry an existing tag after fixing the workflow
+## Retry an existing tag
 
-Once the updated workflow is on the default branch, use Actions → Release &
-Publish → **Run workflow**, select the updated branch and enter `sdk-v1.7.0`
-(or another existing tag) as `release_tag`. This uses the updated workflow while
-building the source from the selected tag. Re-running an old run uses its old
-workflow and will repeat the original failure.
+After a workflow fix reaches the default branch, use **Actions → Release &
+Publish → Run workflow**, select that branch, and enter the existing release tag.
+The job builds the selected tag with the updated workflow. Re-running an old run
+does not use workflow changes made afterward.
 
-Tag-push runs include npm provenance. Manual retries omit provenance because
-GitHub identifies the dispatch branch/commit, not the tag being built; attaching
-that provenance would misidentify the package source. Review the selected tag
-and staged package before approval.
+Tag-push runs include npm provenance. Manual dispatches omit provenance because
+the GitHub identity belongs to the dispatch branch rather than the tag being
+built. Verify the checked-out tag and staged contents before approval.
 
-Do not stage a version that is already staged or published. Review and approve
-the existing staged package instead. GitHub Releases are created manually after
-npm approval; the staging workflow has no repository write permission.
+Do not stage a version that is already staged or published. Review the existing
+package instead. The staging workflow has read-only repository permissions;
+GitHub Releases are created manually after npm approval.
 
 Reference: https://docs.npmjs.com/staged-publishing/
-
-Python publishing still requires the `PYPI_API_TOKEN` secret.

@@ -37,6 +37,8 @@ export interface StreamPart {
 // ── Stream request types ────────────────────────────────────────────
 
 export interface StreamMessage {
+  /** Message id. Auto-generated if omitted; PixelML-backed agents require one. */
+  id?: string;
   role: "user" | "assistant" | "system";
   content: string;
   experimental_attachments?: Array<{
@@ -285,11 +287,12 @@ export class AgentStream implements AsyncIterable<StreamPart> {
     const reader = body.getReader();
     const decoder = new TextDecoder();
     let buffer = "";
+    let finished = false;
 
     try {
       while (true) {
         const { done, value } = await reader.read();
-        if (done) break;
+        if (done) { finished = true; break; }
 
         buffer += decoder.decode(value, { stream: true });
 
@@ -323,6 +326,7 @@ export class AgentStream implements AsyncIterable<StreamPart> {
         }
       }
     } finally {
+      if (!finished) await reader.cancel().catch(() => {});
       reader.releaseLock();
       this.emit("end", undefined);
     }

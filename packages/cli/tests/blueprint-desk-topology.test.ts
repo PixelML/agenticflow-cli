@@ -29,8 +29,8 @@ describe("autonomous-desk blueprint", () => {
     const planner = specs.find((s) => s.slotKey === "planner")!;
     const critic = specs.find((s) => s.slotKey === "critic")!;
     const researcher = specs.find((s) => s.slotKey === "researcher")!;
-    expect(planner.body["model"]).toBe("agenticflow/gpt-4o-mini");
-    expect(critic.body["model"]).toBe("agenticflow/gpt-4o-mini");
+    expect(planner.body["model"]).toBe("agenticflow/gpt-5-nano");
+    expect(critic.body["model"]).toBe("agenticflow/gpt-5-nano");
     // prose slots follow the default model, not the router pin
     expect(researcher.body["model"]).not.toBe(undefined);
     expect(planner.body["response_format"]).toBeTruthy();
@@ -43,7 +43,6 @@ describe("autonomous-desk blueprint", () => {
     for (const slotKey of ["planner", "critic"]) {
       const rf = specs.find((s) => s.slotKey === slotKey)!.body["response_format"] as Record<
         string,
-        // eslint-disable-next-line @typescript-eslint/no-explicit-any
         any
       >;
       expect(rf["enable"]).toBe(true);

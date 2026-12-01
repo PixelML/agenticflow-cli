@@ -12,6 +12,19 @@ export interface PaperclipConnectorConfig {
   paperclipUrl: string;
 }
 
+const resourceIdPattern = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/;
+
+/**
+ * Paperclip payload IDs are interpolated into Paperclip API paths. Keep them
+ * to a single path segment so a heartbeat cannot address unrelated endpoints.
+ */
+function requireResourceId(value: unknown, field: string): string {
+  if (typeof value !== "string" || !resourceIdPattern.test(value) || value === "." || value === "..") {
+    throw new Error(`Invalid ${field}: expected a single resource identifier.`);
+  }
+  return value;
+}
+
 export class PaperclipConnector implements ChannelConnector {
   readonly name = "paperclip";
   private pc: PaperclipResource;
@@ -31,9 +44,10 @@ export class PaperclipConnector implements ChannelConnector {
     };
 
     if (!payload.agentId) throw new Error("Missing agentId in payload");
+    const paperclipAgentId = requireResourceId(payload.agentId, "agentId");
 
     // Look up AF agent ID from Paperclip agent metadata
-    const pcAgent = await this.pc.getAgent(payload.agentId);
+    const pcAgent = await this.pc.getAgent(paperclipAgentId);
     const meta = (pcAgent.metadata ?? {}) as Record<string, unknown>;
     const afAgentId = meta.af_agent_id as string | undefined;
     const afStreamUrl = meta.af_stream_url as string | undefined;
@@ -44,7 +58,8 @@ export class PaperclipConnector implements ChannelConnector {
 
     // Build message from Paperclip context — handle missing/partial context
     const ctx = payload.context ?? {};
-    const issueId = (ctx.issueId ?? ctx.taskId ?? ctx.taskKey) as string | undefined;
+    const rawIssueId = (ctx.issueId ?? ctx.taskId ?? ctx.taskKey) as string | undefined;
+    const issueId = rawIssueId ? requireResourceId(rawIssueId, "issueId") : undefined;
     const parts: string[] = [];
 
     if (ctx.wakeReason) parts.push(`Reason: ${ctx.wakeReason}`);
@@ -72,14 +87,16 @@ export class PaperclipConnector implements ChannelConnector {
       message: parts.join("\n"),
       threadId: stableThreadId,
       label: (ctx.taskKey as string) ?? issueId ?? "heartbeat",
-      replyContext: { issueId, agentId: payload.agentId },
+      replyContext: { issueId, agentId: paperclipAgentId },
     };
   }
 
   async postResult(task: InboundTask, resultText: string): Promise<void> {
     const issueId = task.replyContext.issueId as string | undefined;
     if (issueId && resultText) {
-      await this.pc.addComment(issueId, { body: `**Agent Response:**\n\n${resultText}` });
+      await this.pc.addComment(requireResourceId(issueId, "issueId"), {
+        body: `**Agent Response:**\n\n${resultText}`,
+      });
     }
   }
 }

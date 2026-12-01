@@ -38,6 +38,15 @@ export interface ChannelConnector {
   readonly name: string;
 
   /**
+   * How the connector authenticates an inbound webhook.
+   *
+   * `gateway-secret` requires the shared gateway secret. Connectors that
+   * verify an HMAC (Linear) can advertise `provider-signature` and stay usable
+   * behind a public bind without asking the provider to send a custom header.
+   */
+  readonly webhookAuth?: "gateway-secret" | "provider-signature";
+
+  /**
    * Parse incoming webhook → InboundTask.
    * Return null to acknowledge but skip.
    */

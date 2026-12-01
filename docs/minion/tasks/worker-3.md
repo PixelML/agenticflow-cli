@@ -1,3 +1,5 @@
+> **Historical record.** This minion prompt was written against an earlier Python CLI and workspace. The scripts and commands below may no longer exist; use the current Node commands in `README.md`, `CONTRIBUTING.md` and `docs/release.md`.
+
 You are worker-3 (`qa-remediation`) for agenticflow-cli.
 
 Mission:

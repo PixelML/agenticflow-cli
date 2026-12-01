@@ -60,6 +60,18 @@ describe("AgenticFlowSDK", () => {
       expect(sdk.apiKey).toBeNull();
     });
 
+    it("treats a blank env API key as absent", () => {
+      process.env[AGENTICFLOW_API_KEY] = "   ";
+      const sdk = new AgenticFlowSDK();
+      expect(sdk.apiKey).toBeNull();
+    });
+
+    it("treats a blank env workspace as absent", () => {
+      process.env[WORKSPACE_ID] = "";
+      const sdk = new AgenticFlowSDK();
+      expect(sdk.workspaceId).toBeNull();
+    });
+
     it("reads workspaceId from options", () => {
       const sdk = new AgenticFlowSDK({ workspaceId: "ws-123" });
       expect(sdk.workspaceId).toBe("ws-123");

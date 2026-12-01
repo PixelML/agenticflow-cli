@@ -6,9 +6,20 @@
  */
 
 import type { ChannelConnector, InboundTask } from "../connector.js";
+import { postJsonToSafeCallback } from "../url-safety.js";
+
+export interface WebhookConnectorConfig {
+  /** Allow callbacks to loopback/private addresses (opt-in, for local dev). */
+  allowPrivateCallbacks?: boolean;
+}
 
 export class WebhookConnector implements ChannelConnector {
   readonly name = "webhook";
+  private config: WebhookConnectorConfig;
+
+  constructor(config: WebhookConnectorConfig = {}) {
+    this.config = config;
+  }
 
   async parseWebhook(
     _headers: Record<string, string | string[] | undefined>,
@@ -23,6 +34,17 @@ export class WebhookConnector implements ChannelConnector {
     };
 
     if (!p.agent_id || !p.message) throw new Error("Required: agent_id, message");
+    if (p.callback_url) {
+      let callback: URL;
+      try {
+        callback = new URL(p.callback_url);
+      } catch {
+        throw new Error("Required: callback_url must be an absolute http(s) URL");
+      }
+      if (callback.protocol !== "https:" && callback.protocol !== "http:") {
+        throw new Error("Required: callback_url must be an absolute http(s) URL");
+      }
+    }
 
     return {
       afAgentId: p.agent_id,
@@ -34,18 +56,18 @@ export class WebhookConnector implements ChannelConnector {
   }
 
   async postResult(task: InboundTask, resultText: string): Promise<void> {
-    const url = task.replyContext.callbackUrl as string | undefined;
-    if (url) {
-      await fetch(url, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
+    const raw = task.replyContext.callbackUrl as string | undefined;
+    if (raw) {
+      await postJsonToSafeCallback(
+        raw,
+        {
           task: task.label,
           agent_id: task.afAgentId,
           thread_id: task.threadId,
           result: resultText,
-        }),
-      });
+        },
+        { allowPrivate: this.config.allowPrivateCallbacks === true },
+      );
     }
   }
 }

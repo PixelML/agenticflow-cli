@@ -6,6 +6,7 @@ import {
   slotToNodeName,
 } from "../src/cli/blueprint-to-workforce.js";
 import { listBlueprints, getBlueprint } from "../src/cli/company-blueprints.js";
+import { KNOWN_MODELS } from "../src/cli/utils/models.js";
 
 describe("slotToNodeName", () => {
   it("lowercases and sanitizes the role", () => {
@@ -89,7 +90,7 @@ describe("blueprintToAgentSpecs — full deploy agent create payloads (v1.6)", (
       expect(s.body["name"]).toContain("Acme Marketing");
       expect(s.body["project_id"]).toBe("proj-1");
       expect(s.body["tools"]).toEqual([]);
-      expect(s.body["model"]).toBe("agenticflow/gpt-4o-mini");
+      expect(s.body["model"]).toBe("agenticflow/gpt-5-nano");
       expect(typeof s.body["system_prompt"]).toBe("string");
       expect((s.body["system_prompt"] as string).length).toBeGreaterThan(50);
     }
@@ -103,6 +104,20 @@ describe("blueprintToAgentSpecs — full deploy agent create payloads (v1.6)", (
       model: "agenticflow/gemma-4-31b-it",
     });
     for (const s of specs) expect(s.body["model"]).toBe("agenticflow/gemma-4-31b-it");
+  });
+
+  it("deploys router slots with supported models while preserving structured-output schemas", () => {
+    const blueprints = listBlueprints().filter(bp => bp.agents.some(slot => slot.modelOverride));
+    expect(blueprints.length).toBeGreaterThan(0);
+    for (const bp of blueprints) {
+      const specs = blueprintToAgentSpecs(bp, { projectId: "p", workforceName: "Router", model: "agenticflow/qwen-3.5-flash" });
+      for (const spec of specs) {
+        const slot = bp.agents.find(agent => agent.role === spec.slotKey);
+        if (!slot?.modelOverride) continue;
+        expect(KNOWN_MODELS, `${bp.id}/${spec.slotKey}`).toContain(spec.body.model);
+        expect(spec.body.response_format).toEqual(slot.responseFormat);
+      }
+    }
   });
 
   it("system prompt references role + blueprint goal", () => {
@@ -176,6 +191,14 @@ describe("buildAgentWiredGraph — full deploy graph wiring (v1.6)", () => {
     expect(() => blueprintToAgentSpecs(bp, { projectId: "p", workforceName: "T" })).toThrow(
       /needs pixelml connection/,
     );
+  });
+
+  it("requires and resolves PixelML tool connections even without a category hint", () => {
+    const original = getBlueprint("dev-shop")!;
+    const bp = { ...original, agents: [{ ...original.agents[0]!, plugins: [{ nodeTypeName: "pml_run_tool", input: { model: { value: "pixelml.web.search.news" } } }] }] };
+    expect(() => blueprintToAgentSpecs(bp, { projectId: "p", workforceName: "T" })).toThrow(/pixelml connection/);
+    const specs = blueprintToAgentSpecs(bp, { projectId: "p", workforceName: "T", connectionsByCategory: { pixelml: "connection-1" } });
+    expect(specs[0].body.plugins).toEqual([expect.objectContaining({ connection: "connection-1", plugin_id: "pml_run_tool" })]);
   });
 
   it("every agent/workforce blueprint round-trips through full deploy without error", () => {

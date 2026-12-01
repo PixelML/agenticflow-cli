@@ -5,8 +5,8 @@
  * Composed skills chain multiple atomic skills with optional local scripts.
  */
 
-import { existsSync, readFileSync, readdirSync, statSync } from "node:fs";
-import { resolve, join } from "node:path";
+import { existsSync, lstatSync, readFileSync, readdirSync, realpathSync } from "node:fs";
+import { isAbsolute, join, relative, resolve, sep } from "node:path";
 import { parse as parseYaml } from "yaml";
 
 // ───────────────────────────────────────────────────────────────────
@@ -60,6 +60,60 @@ export interface ResolvedSkill {
   skill: SkillDefinition;
 }
 
+/** True when `candidate` is the directory `root` or one of its descendants. */
+function pathIsInside(root: string, candidate: string): boolean {
+  const rel = relative(root, candidate);
+  return rel.length === 0 || (!rel.startsWith("..") && !isAbsolute(rel));
+}
+
+/** Return the first symbolic-link component from `root` through `candidate`. */
+function findSymlinkComponent(root: string, candidate: string): string | null {
+  let current = resolve(root);
+  if (lstatSync(current, { throwIfNoEntry: false })?.isSymbolicLink()) return current;
+  for (const part of relative(current, resolve(candidate)).split(sep)) {
+    if (!part) continue;
+    current = resolve(current, part);
+    if (lstatSync(current, { throwIfNoEntry: false })?.isSymbolicLink()) return current;
+  }
+  return null;
+}
+
+/**
+ * Resolve a composed skill's local script inside its pack. Scripts are passed
+ * to bash as an argv value, so shell metacharacters in the filename are data.
+ */
+export function resolvePackScript(skillDir: string, script: string): string {
+  const packRoot = resolve(skillDir, "..", "..");
+  const candidate = resolve(packRoot, script);
+  if (!pathIsInside(packRoot, candidate)) {
+    throw new Error(`Local skill script '${script}' resolves outside its pack.`);
+  }
+  if (findSymlinkComponent(packRoot, candidate)) {
+    throw new Error(
+      `Local skill script '${script}' resolves outside its pack or traverses a symbolic link.`,
+    );
+  }
+
+  let realRoot: string;
+  let realCandidate: string;
+  try {
+    realRoot = realpathSync(packRoot);
+    // Rebase the lexical candidate on the canonical root. On macOS, paths such
+    // as /var are reached through a system symlink; mixing /var and /private
+    // forms can make a valid link appear missing on older Node releases.
+    realCandidate = realpathSync(resolve(realRoot, relative(packRoot, candidate)));
+  } catch {
+    throw new Error(`Local skill script '${script}' does not exist.`);
+  }
+  if (!pathIsInside(realRoot, realCandidate)) {
+    throw new Error(`Local skill script '${script}' resolves outside its pack.`);
+  }
+  if (!lstatSync(candidate).isFile()) {
+    throw new Error(`Local skill script '${script}' is not a regular file.`);
+  }
+  return realCandidate;
+}
+
 // ───────────────────────────────────────────────────────────────────
 // Loader
 // ───────────────────────────────────────────────────────────────────
@@ -83,7 +137,7 @@ export function loadSkillDefinition(skillDir: string): SkillDefinition {
 
   for (const { file } of candidates) {
     const filePath = join(dir, file);
-    if (existsSync(filePath)) {
+    if (existsSync(filePath) && !lstatSync(filePath).isSymbolicLink()) {
       const raw = readFileSync(filePath, "utf-8");
       const parsed = parseYaml(raw);
       if (!isRecord(parsed)) {
@@ -197,12 +251,15 @@ function parseSteps(raw: unknown): SkillStep[] | undefined {
 export function findSkillsInPack(packRoot: string): SkillDefinition[] {
   const skillsDir = resolve(packRoot, "skills");
   if (!existsSync(skillsDir)) return [];
+  if (findSymlinkComponent(packRoot, skillsDir)) return [];
 
   const entries = readdirSync(skillsDir);
   const skills: SkillDefinition[] = [];
   for (const entry of entries) {
     const entryPath = join(skillsDir, entry);
-    if (!statSync(entryPath).isDirectory()) continue;
+    const entryStat = lstatSync(entryPath);
+    if (!entryStat.isDirectory() || entryStat.isSymbolicLink() ||
+        findSymlinkComponent(skillsDir, entryPath)) continue;
     try {
       skills.push(loadSkillDefinition(entryPath));
     } catch {
@@ -316,16 +373,23 @@ export function resolveSkillByName(
   for (const packRoot of searchPaths) {
     const skillsDir = resolve(packRoot, "skills");
     if (!existsSync(skillsDir)) continue;
+    // Never follow a link from the pack root into another directory. The same
+    // rule is applied by findSkillsInPack when provisioning a pack.
+    if (findSymlinkComponent(packRoot, skillsDir)) continue;
 
     // Check for exact directory match first
     const directPath = join(skillsDir, name);
-    if (existsSync(directPath) && statSync(directPath).isDirectory()) {
-      try {
-        const skill = loadSkillDefinition(directPath);
-        const packName = extractPackName(packRoot);
-        return { path: directPath, packName, skill };
-      } catch {
-        // fall through to scan
+    if (pathIsInside(skillsDir, directPath) && existsSync(directPath)) {
+      const directStat = lstatSync(directPath);
+      if (directStat.isDirectory() && !directStat.isSymbolicLink() &&
+          !findSymlinkComponent(skillsDir, directPath)) {
+        try {
+          const skill = loadSkillDefinition(directPath);
+          const packName = extractPackName(packRoot);
+          return { path: directPath, packName, skill };
+        } catch {
+          // fall through to scan
+        }
       }
     }
 
@@ -333,7 +397,9 @@ export function resolveSkillByName(
     const entries = readdirSync(skillsDir);
     for (const entry of entries) {
       const entryPath = join(skillsDir, entry);
-      if (!statSync(entryPath).isDirectory()) continue;
+      const entryStat = lstatSync(entryPath);
+      if (!entryStat.isDirectory() || entryStat.isSymbolicLink() ||
+          findSymlinkComponent(skillsDir, entryPath)) continue;
       try {
         const skill = loadSkillDefinition(entryPath);
         if (skill.name === name) {

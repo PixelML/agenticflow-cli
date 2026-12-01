@@ -1,6 +1,6 @@
 # AgenticFlow CLI Agent-First Usage Guide
 
-Date: 2026-02-19  
+Updated: 2026-12-01
 Repo: `agenticflow-cli`
 
 ## Purpose
@@ -10,9 +10,10 @@ The AgenticFlow CLI is now the first-class operator surface for agents: no MCP d
 Use this as the primary control plane:
 
 - Installed command: `agenticflow`
-- Wrapper script: `python scripts/agenticflow_cli.py`
+- Short alias: `af`
 
-Both expose the same CLI commands.
+For a source checkout, run `npm ci && npm run build`, then invoke
+`node packages/cli/dist/bin/agenticflow.js`.
 
 ## Agent-first onboarding path
 
@@ -75,16 +76,18 @@ These playbooks are distilled from the internal skill docs into CLI-first execut
 ## Auth & runtime config
 
 - Primary token env: `AGENTICFLOW_PUBLIC_API_KEY`
-- Base URL env: `NEXT_PUBLIC_BASE_API_URL`
+- Base URL env: `AGENTICFLOW_BASE_URL`
 - Default base URL: `https://api.agenticflow.ai/`
 - `--token` bearer override is intentionally unsupported.
 - All `--dry-run` calls include a machine-parsable request summary.
 
 ## Validation gates
 
-- Unit tests:
-  - `PYTHONPATH=. .venv/bin/python -m pytest -q app/tests/unit/cli --confcutdir=app/tests/unit`
-- Live smoke:
-  - `PYTHONPATH=. .venv/bin/python scripts/public_api_smoke_harness.py --env-file ./.env`
+- Lint, build and tests:
+  - `npm run check`
+- Release preflight:
+  - `bash scripts/release_readiness.sh`
+- Optional authenticated check:
+  - `bash scripts/release_readiness.sh --skip-install --live-gate --env-file ./.env`
 
 Release-ready status requires both gates passing and a completed `doctor` preflight.
